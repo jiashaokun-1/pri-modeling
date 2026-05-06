@@ -1,0 +1,966 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DeepSeek V4 Pro 模型架构详解</title>
+<style>
+  :root {
+    --bg: #0f1117; --card-bg: #1a1d2e; --card-border: #2a2d3e;
+    --text: #e0e0e8; --text-dim: #8888a0; --accent: #6c8cff;
+    --accent2: #ff6b9d; --accent3: #4ecdc4; --accent4: #ffd93d;
+    --accent5: #c084fc; --code-bg: #12141f;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif; background:var(--bg); color:var(--text); line-height:1.8; max-width:960px; margin:0 auto; padding:20px 24px; }
+  h1 { text-align:center; font-size:2em; margin:30px 0 8px; background:linear-gradient(135deg,var(--accent),var(--accent5)); -webkit-background-clip:text; -webkit-text-fill-color:transparent; }
+  .subtitle { text-align:center; color:var(--text-dim); margin-bottom:40px; }
+  h2 { font-size:1.5em; margin:48px 0 18px; padding-bottom:8px; border-bottom:2px solid var(--card-border); color:var(--accent); }
+  h3 { font-size:1.2em; margin:28px 0 10px; color:var(--accent3); }
+  h4 { font-size:1.05em; margin:18px 0 8px; color:var(--accent4); }
+  p { margin:8px 0; }
+  a { color:var(--accent); text-decoration:none; }
+  a:hover { text-decoration:underline; }
+  ul,ol { margin:6px 0 6px 22px; }
+  li { margin:4px 0; }
+
+  .card { background:var(--card-bg); border:1px solid var(--card-border); border-radius:10px; padding:20px; margin:14px 0; }
+  .card-title { font-size:1.05em; font-weight:600; color:var(--accent); margin-bottom:10px; }
+
+  code { font-family:'SF Mono','Fira Code',monospace; background:var(--code-bg); padding:1px 5px; border-radius:3px; font-size:0.88em; color:var(--accent3); }
+  pre { background:var(--code-bg); border:1px solid var(--card-border); border-radius:8px; padding:14px; overflow-x:auto; margin:10px 0; font-family:'SF Mono','Fira Code',monospace; font-size:0.82em; line-height:1.6; white-space:pre; }
+
+  table { width:100%; border-collapse:collapse; margin:10px 0; font-size:0.88em; }
+  th,td { padding:7px 10px; text-align:left; border-bottom:1px solid var(--card-border); }
+  th { background:var(--code-bg); color:var(--accent); font-weight:600; }
+  tr:hover td { background:rgba(108,140,255,0.05); }
+
+  .badge { display:inline-block; padding:2px 7px; border-radius:3px; font-size:0.76em; font-weight:600; margin:0 3px; }
+  .badge-new { background:rgba(255,107,157,0.15); color:var(--accent2); }
+  .badge-tp { background:rgba(78,205,196,0.15); color:var(--accent3); }
+  .badge-formula { background:rgba(255,217,61,0.12); color:var(--accent4); font-family:monospace; }
+
+  .formula-block { background:rgba(255,217,61,0.06); border-left:3px solid var(--accent4); padding:12px 16px; margin:12px 0; border-radius:0 8px 8px 0; font-family:'SF Mono','Fira Code',monospace; font-size:0.88em; overflow-x:auto; }
+  .var-list { margin:6px 0 6px 16px; font-size:0.88em; }
+  .var-list dt { font-weight:600; color:var(--accent3); font-family:monospace; float:left; clear:left; width:280px; }
+  .var-list dd { margin-left:290px; margin-bottom:4px; }
+
+  .step { margin:10px 0; padding-left:16px; border-left:2px solid var(--card-border); }
+  .step-num { font-weight:700; color:var(--accent); font-size:0.9em; }
+
+  details { margin:10px 0; border:1px solid var(--card-border); border-radius:8px; background:var(--card-bg); }
+  details summary { padding:10px 14px; cursor:pointer; font-weight:600; color:var(--accent); user-select:none; }
+  details summary:hover { background:rgba(108,140,255,0.05); }
+  details[open] summary { border-bottom:1px solid var(--card-border); }
+  details .detail-content { padding:14px; }
+
+  .compare-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin:14px 0; }
+  @media (max-width:700px) { .compare-grid { grid-template-columns:1fr; } }
+
+  .shape-note { background:rgba(78,205,196,0.08); border:1px solid rgba(78,205,196,0.2); border-radius:6px; padding:8px 12px; margin:8px 0; font-size:0.88em; }
+  .shape-note code { color:var(--accent3); }
+
+  .toc { position:fixed; top:16px; right:16px; width:200px; max-height:calc(100vh - 32px); overflow-y:auto; background:var(--card-bg); border:1px solid var(--card-border); border-radius:10px; padding:14px; font-size:0.75em; z-index:100; }
+  .toc-title { font-weight:700; color:var(--accent); margin-bottom:6px; }
+  .toc a { display:block; padding:3px 0; color:var(--text-dim); text-decoration:none; }
+  .toc a:hover { color:var(--accent); }
+  @media (max-width:1300px) { .toc { display:none; } }
+
+  .section-anchor { scroll-margin-top:20px; }
+
+  .tp-box { background:rgba(78,205,196,0.08); border:1px dashed var(--accent3); border-radius:6px; padding:6px 10px; margin:6px 0; font-size:0.85em; }
+  .tp-box::before { content:"TP=2 示例 "; font-weight:700; color:var(--accent3); }
+</style>
+</head>
+<body>
+
+<nav class="toc">
+  <div class="toc-title">目录</div>
+  <a href="#params">模型参数</a>
+  <a href="#pipeline">整体数据流</a>
+  <a href="#embedding">词嵌入层</a>
+  <a href="#hc-expand">HC 扩展</a>
+  <a href="#block">Transformer Block</a>
+  <a href="#hc-mechanism">Hyper-Connection</a>
+  <a href="#attention">MLA 注意力</a>
+  <a href="#q-proj">Q 投影</a>
+  <a href="#kv-proj">KV 投影</a>
+  <a href="#compressor">KV 压缩器</a>
+  <a href="#indexer">稀疏索引器</a>
+  <a href="#sparse-attn">稀疏注意力计算</a>
+  <a href="#o-proj">O 投影</a>
+  <a href="#moe">MoE 混合专家</a>
+  <a href="#gate">路由门控</a>
+  <a href="#expert">专家网络</a>
+  <a href="#hc-head">HC 头 & 输出</a>
+  <a href="#mtp">MTP</a>
+  <a href="#quant">量化策略</a>
+  <a href="#layer-types">层类型分类</a>
+</nav>
+
+<h1>DeepSeek V4 Pro 模型架构详解</h1>
+<p class="subtitle">1.6T 参数 · 49B 激活参数 · 以 TP=2 为例逐算子拆解</p>
+
+<!-- ======================== PARAMS ======================== -->
+<h2 id="params" class="section-anchor">模型参数 &amp; TP=2 分片约定</h2>
+
+<p>全文以 <code>TP=2</code>（2 卡张量并行）为例。<strong>关键量</strong>：每个变量名后标注 TP=2 时的实际值。</p>
+
+<table>
+  <tr><th>符号</th><th>全局值</th><th>TP=2 每卡值</th><th>说明</th></tr>
+  <tr><td><code>B</code></td><td colspan="2">2</td><td>batch size</td></tr>
+  <tr><td><code>S</code></td><td colspan="2">128</td><td>序列长度（prefill）</td></tr>
+  <tr><td><code>dim</code></td><td colspan="2">7,168</td><td>模型隐藏维度</td></tr>
+  <tr><td><code>vocab_size (V)</code></td><td>129,280</td><td>64,640</td><td>词表大小 → 每卡分片</td></tr>
+  <tr><td><code>n_heads (H)</code></td><td>128</td><td>64</td><td>注意力头数 → 每卡分片</td></tr>
+  <tr><td><code>head_dim (D)</code></td><td colspan="2">512</td><td>每头维度（D_rope=64 + D_nope=448）</td></tr>
+  <tr><td><code>q_lora_rank (R_q)</code></td><td colspan="2">1,536</td><td>Q 低秩压缩维度</td></tr>
+  <tr><td><code>o_lora_rank (R_o)</code></td><td colspan="2">1,024</td><td>O 低秩压缩维度</td></tr>
+  <tr><td><code>o_groups (G)</code></td><td>16</td><td>8</td><td>O 投影分组数 → 每卡分片</td></tr>
+  <tr><td><code>hc_mult (M_hc)</code></td><td colspan="2">4</td><td>Hyper-Connection 副本数</td></tr>
+  <tr><td><code>n_routed_experts</code></td><td>384</td><td>192</td><td>路由专家总数 → 每卡分片</td></tr>
+  <tr><td><code>n_activated_experts (K)</code></td><td colspan="2">6</td><td>每 token 激活专家数</td></tr>
+  <tr><td><code>moe_inter_dim</code></td><td colspan="2">3,072</td><td>专家 FFN 中间维度</td></tr>
+  <tr><td><code>window_size (W)</code></td><td colspan="2">128</td><td>滑动窗口大小</td></tr>
+  <tr><td><code>index_n_heads (H_idx)</code></td><td>64</td><td>32</td><td>索引器头数 → 每卡分片</td></tr>
+  <tr><td><code>index_head_dim (D_idx)</code></td><td colspan="2">128</td><td>索引器头维度</td></tr>
+  <tr><td><code>index_topk</code></td><td colspan="2">1,024</td><td>索引器选取位置数</td></tr>
+</table>
+
+<!-- ======================== PIPELINE ======================== -->
+<h2 id="pipeline" class="section-anchor">整体数据流</h2>
+
+<pre>
+input_ids [B=2, S=128]
+  │
+  ▼
+ParallelEmbedding  →  [2, 128, 7168]       ← TP=2: 每卡 64640 行，all_reduce
+  │
+  ▼
+HC Expand          →  [2, 128, 4, 7168]    ← unsqueeze + repeat
+  │
+  ▼
+×61 Block          →  [2, 128, 4, 7168]    ← HC_Pre → Attn → HC_Post → HC_Pre → MoE → HC_Post
+  │
+  ▼
+HC Head + Norm     →  [2, 128, 7168]       ← 加权求和 4→1
+  │
+  ▼
+ParallelHead       →  [2, 129280]          ← TP=2: 每卡 [2, 64640]，all_gather
+</pre>
+
+<!-- ======================== EMBEDDING ======================== -->
+<h2 id="embedding" class="section-anchor">词嵌入层 (ParallelEmbedding)</h2>
+
+<div class="formula-block">
+输入: <code>x</code> — 整数 token ID 张量<br>
+权重: <code>W_emb</code> — 嵌入矩阵<br><br>
+y[b][s][d] = W_emb[ x[b][s] ][d]<br><br>
+输出: <code>y</code>
+</div>
+
+<dl class="var-list">
+  <dt>x</dt><dd>输入 token ID，形状 <code>[B, S]</code> = <code>[2, 128]</code></dd>
+  <dt>W_emb</dt><dd>嵌入矩阵，全局 <code>[V, dim]</code> = <code>[129280, 7168]</code></dd>
+  <dt>y</dt><dd>嵌入向量，形状 <code>[B, S, dim]</code> = <code>[2, 128, 7168]</code></dd>
+</dl>
+
+<div class="tp-box">
+每卡持有 <code>W_emb</code> 的 <code>[64640, 7168]</code> 行。对于不在本卡范围内的 token ID，置零后 <code>all_reduce</code> 求和，得到完整嵌入。
+</div>
+
+<!-- ======================== HC EXPAND ======================== -->
+<h2 id="hc-expand" class="section-anchor">HC 扩展</h2>
+
+<div class="formula-block">
+h = y.unsqueeze(dim=2).repeat(1, 1, M_hc, 1)
+</div>
+
+<dl class="var-list">
+  <dt>y</dt><dd>嵌入层输出 <code>[2, 128, 7168]</code></dd>
+  <dt>M_hc</dt><dd>= 4，Hyper-Connection 副本数</dd>
+  <dt>h</dt><dd>扩展后 <code>[2, 128, 4, 7168]</code> — 4 份完全相同的副本</dd>
+</dl>
+
+<!-- ======================== BLOCK ======================== -->
+<h2 id="block" class="section-anchor">Transformer Block</h2>
+
+<p>61 个 Block 结构相同，每个 Block 的前向传播：</p>
+
+<pre>
+def forward(x):                              # x: [B, S, M_hc, dim] = [2, 128, 4, 7168]
+
+    # ---- Attention 子层 ----
+    residual = x                              # 保存用于 HC Post-Mix
+    x, post_a, comb_a = hc_pre(x, hc_attn_fn, hc_attn_scale, hc_attn_base)
+                                               # [2,128,4,7168] → x:[2,128,7168], post:[2,128,4], comb:[2,128,4,4]
+    x = attn_norm(x)                          # RMSNorm: [2, 128, 7168]
+    x = attention(x, start_pos)               # MLA: [2, 128, 7168] → [2, 128, 7168]
+    x = hc_post(x, residual, post_a, comb_a)  # [2,128,7168] → [2,128,4,7168]
+
+    # ---- FFN (MoE) 子层 ----
+    residual = x
+    x, post_f, comb_f = hc_pre(x, hc_ffn_fn, hc_ffn_scale, hc_ffn_base)
+    x = ffn_norm(x)                           # RMSNorm: [2, 128, 7168]
+    x = moe(x, input_ids)                     # MoE: [2, 128, 7168] → [2, 128, 7168]
+    x = hc_post(x, residual, post_f, comb_f)  # [2,128,7168] → [2,128,4,7168]
+
+    return x                                   # [2, 128, 4, 7168]
+</pre>
+
+<!-- ======================== HC MECHANISM ======================== -->
+<h2 id="hc-mechanism" class="section-anchor">Hyper-Connection 机制</h2>
+
+<h3>HC Pre-Mix: 4 份 → 1 份</h3>
+
+<p>将 M_hc=4 份隐藏状态压缩为 1 份，交给子层处理。同时保存 <code>post</code> 和 <code>comb</code> 用于 HC Post-Mix 恢复。</p>
+
+<div class="step">
+  <span class="step-num">Step 1: 展平 + 数值归一化</span>
+  <div class="formula-block">
+x_flat = x.flatten(dim=2)                  # [2,128,4,7168] → [2,128,28672]
+                                            # 28672 = M_hc × dim = 4 × 7168
+rsqrt = 1 / sqrt( mean(x_flat², dim=-1) + eps )
+                                            # [2, 128, 1]  — 每个 token 位置一个 rsqrt
+  </div>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 2: 投影得到混合参数</span>
+  <div class="formula-block">
+mixes = Linear(x_flat, hc_fn) × rsqrt      # hc_fn: [24, 28672]
+                                            # x_flat: [2, 128, 28672]
+                                            # Linear → [2, 128, 24]
+                                            # × rsqrt → [2, 128, 24]
+
+# 其中 mix_hc = (2 + M_hc) × M_hc = (2+4)×4 = 24
+  </div>
+  <dl class="var-list">
+    <dt>hc_fn</dt><dd>形状 <code>[24, 28672]</code>，可学习权重，将 4 份拼接的隐藏状态映射到混合参数</dd>
+    <dt>mixes</dt><dd>形状 <code>[2, 128, 24]</code>，24 个混合参数，后续分成 pre/post/comb 三组</dd>
+  </dl>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 3: Sinkhorn 分解</span>
+  <div class="formula-block">
+# 将 24 个 mixes 分成 3 组
+pre[i]  = sigmoid(mixes[i] × scale[0] + base[i]) + eps      # i ∈ [0, 3], 共 4 个
+post[i] = 2 × sigmoid(mixes[i+4] × scale[1] + base[i+4])   # i ∈ [0, 3], 共 4 个
+comb_raw[j][k] = mixes[8 + j×4 + k] × scale[2] + base[8 + j×4 + k]  # j,k ∈ [0,3]
+
+# pre:  [2, 128, 4]   — 每份副本的压缩前权重
+# post: [2, 128, 4]   — 子层输出后每份副本的缩放因子
+# comb: [2, 128, 4, 4] — 4×4 组合矩阵（原始值，需要 Sinkhorn 归一化）
+  </div>
+  <dl class="var-list">
+    <dt>scale</dt><dd><code>[3]</code>，三个可学习标量，控制 sigmoid 的斜率</dd>
+    <dt>base</dt><dd><code>[24]</code>，24 个可学习偏置</dd>
+    <dt>eps</dt><dd>= 1e-6，防止除零</dd>
+  </dl>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 4: Sinkhorn 归一化（对 comb 矩阵）</span>
+  <div class="formula-block">
+# 先做一次 softmax 初始化
+comb = softmax(comb_raw, dim=-1) + eps      # 行归一化
+
+# 20 轮交替归一化
+for iter in range(20):
+    comb = comb / (comb.sum(dim=-1) + eps)  # 行归一化: 每行之和 = 1
+    comb = comb / (comb.sum(dim=-2) + eps)  # 列归一化: 每列之和 = 1
+
+# 结果: comb 趋近于双随机矩阵 (每行、每列之和都为 1)
+  </div>
+  <p>双随机矩阵保证信息在 4 份副本间均匀流动，避免某份被忽略。</p>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 5: 加权求和（4→1）</span>
+  <div class="formula-block">
+y = Σ(m=0..3) pre[:,:,m:m+1] × x[:,:,m,:]
+    # pre: [2, 128, 4] → unsqueeze → [2, 128, 4, 1]
+    # x:   [2, 128, 4, 7168]
+    # 逐份相乘后沿 dim=2 求和
+    # y:   [2, 128, 7168]
+  </div>
+</div>
+
+<div class="shape-note">
+<strong>HC Pre-Mix 输出</strong>: <code>x</code> 形状 <code>[2, 128, 7168]</code>（单份），同时保存 <code>post: [2, 128, 4]</code> 和 <code>comb: [2, 128, 4, 4]</code> 供 Post-Mix 使用。
+</div>
+
+<h3>HC Post-Mix: 1 份 → 4 份</h3>
+
+<p>子层（Attention/MoE）处理完毕后，将单份输出恢复为 4 份副本。</p>
+
+<div class="formula-block">
+y[:,:,m,:] = post[:,:,m] × x[:,:,:] + Σ(n=0..3) comb[:,:,m,n] × residual[:,:,n,:]
+
+# x:        [2, 128, 7168]     — 子层输出
+# residual: [2, 128, 4, 7168]  — HC Pre-Mix 之前的原始 4 份副本
+# post:     [2, 128, 4]        — 缩放因子
+# comb:     [2, 128, 4, 4]     — 组合矩阵
+# y:        [2, 128, 4, 7168]  — 恢复为 4 份
+</div>
+
+<dl class="var-list">
+  <dt>post[:,:,m] × x</dt><dd>子层输出乘以第 m 份的缩放系数，广播到 7168 维</dd>
+  <dt>comb[:,:,m,n] × residual[:,:,n,:]</dt><dd>第 m 份新副本从第 n 份旧副本中吸收比例 comb[m][n] 的信息</dd>
+</dl>
+
+<div class="shape-note">
+<strong>HC Post-Mix 输出</strong>: <code>[2, 128, 4, 7168]</code>，恢复为 M_hc=4 份副本，进入下一个子层。
+</div>
+
+<!-- ======================== ATTENTION ======================== -->
+<h2 id="attention" class="section-anchor">多头潜在注意力 (MLA) — 完整拆解</h2>
+
+<p>MLA 的核心创新：<strong>K 和 V 共用一个低维投影</strong>，极大减少 KV Cache。传统 MHA 的 KV Cache 每个token需要 <code>n_heads × head_dim × 2 = 128×512×2 = 131072</code> 个元素，而 MLA 只需 <code>head_dim = 512</code> 个元素，节省 <strong>256 倍</strong>。</p>
+
+<h3 id="q-proj">Q 投影（两阶段低秩）</h3>
+
+<div class="step">
+  <span class="step-num">Step 1: wq_a — 压缩到低秩空间</span>
+  <div class="formula-block">
+qr = wq_a(x)                               # Linear(dim, R_q)
+                                            # x:  [2, 128, 7168]
+                                            # W:  [1536, 7168]   (可学习，默认 FP8)
+                                            # qr: [2, 128, 1536]
+  </div>
+  <dl class="var-list">
+    <dt>x</dt><dd>HC Pre-Mix 输出的单份隐藏状态 <code>[B, S, dim]</code></dd>
+    <dt>W_wq_a</dt><dd>权重矩阵 <code>[R_q, dim]</code> = <code>[1536, 7168]</code>，将 7168 维压缩到 1536 维</dd>
+    <dt>qr</dt><dd>低秩 Q 表示 <code>[B, S, R_q]</code> = <code>[2, 128, 1536]</code></dd>
+  </dl>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 2: q_norm — RMSNorm</span>
+  <div class="formula-block">
+qr = q_norm(qr)                             # RMSNorm(R_q=1536)
+                                            # qr_float = qr.float()
+                                            # var = mean(qr_float², dim=-1)     → [2, 128, 1]
+                                            # qr_normed = qr_float / sqrt(var + eps)
+                                            # output = weight × qr_normed       → [2, 128, 1536]
+  </div>
+  <p>QK Normalization: 归一化 Q 和 K 可以稳定注意力分数的数值范围。</p>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 3: wq_b — 扩展到多头（ColumnParallel）</span>
+  <div class="formula-block">
+q = wq_b(qr)                                # ColumnParallelLinear(R_q, H × D)
+q = q.unflatten(-1, (H_local, D))           # [2,128,65536] → [2,128,64,512]
+  </div>
+  <dl class="var-list">
+    <dt>W_wq_b</dt><dd>全局 <code>[H×D, R_q]</code> = <code>[65536, 1536]</code></dd>
+  </dl>
+  <div class="tp-box">
+    每卡持有 <code>[32768, 1536]</code>（输出维度对半分），输出 <code>[2, 128, 32768]</code>，reshape 后 <code>[2, 128, 64, 512]</code>。
+  </div>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 4: QK Normalization + RoPE</span>
+  <div class="formula-block">
+# Q 向量归一化（沿 head_dim 维度）
+q = q × rsqrt( mean(q², dim=-1) + eps )     # [2, 128, 64, 512]
+
+# 对最后 D_rope=64 维应用旋转位置编码
+q[:, :, :, -64:] = apply_rotary_emb(q[:, :, :, -64:], freqs_cis)
+  </div>
+  <p><code>freqs_cis</code> 由 <code>precompute_freqs_cis</code> 预计算，使用 YaRN 缩放支持长序列外推。</p>
+</div>
+
+<h3 id="kv-proj">KV 投影（共享压缩）</h3>
+
+<div class="step">
+  <span class="step-num">Step 1: wkv — 共享 KV 投影</span>
+  <div class="formula-block">
+kv = wkv(x)                                 # Linear(dim, D)
+                                             # x:  [2, 128, 7168]
+                                             # W:  [512, 7168]    (可学习)
+                                             # kv: [2, 128, 512]
+  </div>
+  <p>关键：K 和 V 不分开投影！它们共享同一个 512 维向量。这就是 "Latent Attention" 中 "Latent" 的含义——用一个低维隐向量同时表示 K 和 V。</p>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 2: kv_norm + RoPE + FP8 量化</span>
+  <div class="formula-block">
+kv = kv_norm(kv)                            # RMSNorm(512) → [2, 128, 512]
+
+# KV 分为两部分:
+#   nope 部分: kv[:, :, :448]    — 不做位置编码，做 FP8 量化
+#   rope 部分: kv[:, :, -64:]    — 做 RoPE，保持高精度
+
+apply_rotary_emb(kv[:, :, -64:], freqs_cis)    # 对 rope 部分做旋转
+act_quant(kv[:, :, :448], block_size=64, inplace=True)  # FP8 量化模拟
+  </div>
+  <dl class="var-list">
+    <dt>D_nope = 448</dt><dd>不做位置编码的维度，量化为 FP8 减少精度占用</dd>
+    <dt>D_rope = 64</dt><dd>应用 RoPE 的维度，保留 BF16 精度确保位置信息准确</dd>
+  </dl>
+</div>
+
+<div class="shape-note">
+<strong>KV Cache 结构</strong>: <code>[B, W + S // ratio, D]</code> = <code>[2, 128 + S//ratio, 512]</code>。前 <code>W=128</code> 个位置是滑动窗口的 KV，后面是压缩 KV。<strong>每个 token 只需 512 个 BF16 元素 = 1 KB</strong>。
+</div>
+
+<!-- ======================== COMPRESSOR ======================== -->
+<h2 id="compressor" class="section-anchor">KV 压缩器 (Compressor)</h2>
+
+<p>压缩器通过<strong>门控加权池化</strong>将连续 <code>ratio</code> 个 token 的 KV 压缩为 1 个。以下分 HCA 和 CSA 两种模式详解。</p>
+
+<h3>CSA 模式 (ratio=4, overlap=True)</h3>
+
+<p>ratio=4 时启用 <strong>overlap（重叠窗口）</strong>，相邻压缩窗口之间有重叠，避免信息在窗口边界处丢失。</p>
+
+<div class="step">
+  <span class="step-num">Step 1: 双线性投影</span>
+  <div class="formula-block">
+coff = 1 + overlap = 1 + 1 = 2              # overlap=True 时 coff=2
+head_dim = D = 512
+coff × D = 2 × 512 = 1024
+
+kv    = wkv(x)                               # Linear(7168, 1024)
+                                             # x:  [2, 128, 7168]  (float32)
+                                             # W:  [1024, 7168]
+                                             # kv: [2, 128, 1024]
+
+score = wgate(x)                             # Linear(7168, 1024)
+                                             # score: [2, 128, 1024]
+  </div>
+  <dl class="var-list">
+    <dt>x</dt><dd>Attention 层的输入（未归一化的原始 hidden）<code>[B, S, dim]</code></dd>
+    <dt>wkv</dt><dd>投影 KV 内容，权重 <code>[1024, 7168]</code>，输出 1024 维</dd>
+    <dt>wgate</dt><dd>投影门控分数，权重 <code>[1024, 7168]</code>，输出 1024 维</dd>
+    <dt>kv</dt><dd>KV 内容，<code>[2, 128, 1024]</code>，前 512 维 = 重叠窗口部分，后 512 维 = 当前窗口部分</dd>
+    <dt>score</dt><dd>门控分数，结构同上</dd>
+  </dl>
+  <p><strong>为什么是 1024 而不是 512？</strong>因为 overlap=True 时需要两组独立的 KV 和 gate：一组用于当前窗口，另一组用于与前一个窗口重叠的部分。<code>coff=2</code> 就是 "coefficient"（系数），表示通道数翻倍。</p>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 2: 按压缩比分组</span>
+  <div class="formula-block">
+ratio = 4
+# 按每 4 个 token 切分（忽略余数）
+cutoff = (S // ratio) × ratio = (128 // 4) × 4 = 128
+kv    = kv[:, :cutoff].unflatten(1, (-1, ratio))
+                                             # [2, 128, 1024] → [2, 32, 4, 1024]
+score = score[:, :cutoff].unflatten(1, (-1, ratio))
+                                             # [2, 128, 1024] → [2, 32, 4, 1024]
+
+# 加上可学习的绝对位置编码
+score = score + ape                          # ape: [4, 1024]  — 每个 ratio 内位置的位置编码
+  </div>
+  <dl class="var-list">
+    <dt>ape</dt><dd><code>[ratio, coff × D]</code> = <code>[4, 1024]</code>，可学习的绝对位置编码，让模型区分组内第 0~3 个位置</dd>
+  </dl>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 3: 重叠变换 (overlap_transform)</span>
+  <div class="formula-block">
+# 将 [B, S/ratio, ratio, 2×D] → [B, S/ratio, 2×ratio, D]
+# 即 [2, 32, 4, 1024] → [2, 32, 8, 512]
+
+# new_tensor[:, t, ratio:, :]   = tensor[:, t, :, D:]    — 当前窗口部分
+# new_tensor[:, t, :ratio, :]   = tensor[:, t-1, :, :D]  — 前一个窗口的重叠部分
+
+# 具体来说:
+#   位置 4~7: 当前第 t 组的后半 (score 部分的 D:)
+#   位置 0~3: 前一组第 t-1 组的前半 (:D)，即 "重叠" 到前一个窗口
+  </div>
+  <p>重叠变换确保每个压缩结果不仅包含当前窗口 4 个 token 的信息，还包含了前一个窗口最后 4 个 token 的信息。</p>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 4: 门控加权池化</span>
+  <div class="formula-block">
+# 对每个压缩组，用 score 的 softmax 作为权重，对 kv 做加权求和
+weights = softmax(score, dim=2)              # [2, 32, 8, 512] — 沿组内 dim 加权
+kv_compressed = Σ(i=0..7) weights[:,:,i,:] × kv[:,:,i,:]
+                                             # [2, 32, 512] — 每组压缩为 1 个 512 维向量
+  </div>
+  <dl class="var-list">
+    <dt>weights</dt><dd>形状 <code>[2, 32, 8, 512]</code>，每组内 8 个位置的 softmax 权重</dd>
+    <dt>kv_compressed</dt><dd>形状 <code>[2, 32, 512]</code>，128 个 token 压缩为 32 个</dd>
+  </dl>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 5: 归一化 + RoPE + FP8 量化</span>
+  <div class="formula-block">
+kv_compressed = norm(kv_compressed)          # RMSNorm(512) → [2, 32, 512]
+apply_rotary_emb(kv_compressed[:, :, -64:], freqs_cis[::4])
+                                             # 每 ratio=4 个位置取一个 RoPE 频率
+act_quant(kv_compressed[:, :, :448], block_size=64, inplace=True)
+                                             # nope 部分 FP8 量化
+# 写入 KV Cache
+kv_cache[:bsz, :S//ratio] = kv_compressed    # [2, 32, 512]
+  </div>
+</div>
+
+<h3>HCA 模式 (ratio=128, overlap=False)</h3>
+
+<p>HCA 模式无重叠，<code>coff=1</code>，流程更简单：</p>
+
+<div class="formula-block">
+coff = 1 + 0 = 1
+coff × D = 512
+
+kv    = wkv(x)                               # Linear(7168, 512) → [2, 128, 512]
+score = wgate(x)                             # Linear(7168, 512) → [2, 128, 512]
+
+# 按 128 切分: 128/128 = 1 组
+kv    = kv.unflatten(1, (-1, 128))           # [2, 1, 128, 512]
+score = score.unflatten(1, (-1, 128)) + ape  # ape: [128, 512]
+
+# 加权求和
+kv_compressed = (kv × softmax(score, dim=2)).sum(dim=2)  # [2, 1, 512]
+</div>
+
+<p>S=128、ratio=128 时恰好压缩为 1 个向量。实际推理中序列更长时，会得到 S/128 个压缩向量。</p>
+
+<!-- ======================== INDEXER ======================== -->
+<h2 id="indexer" class="section-anchor">稀疏索引器 (Indexer)</h2>
+
+<p>CSA 模式下，压缩后的 KV 位置仍然很多（如 S=4096 时有 1024 个）。Indexer 从中选出最相关的 1024 个位置。</p>
+
+<div class="step">
+  <span class="step-num">Step 1: Index Q 投影</span>
+  <div class="formula-block">
+q_idx = wq_b(qr)                             # ColumnParallelLinear(R_q, H_idx × D_idx)
+                                             # qr: [2, 128, 1536]  — 复用主注意力的低秩 Q
+                                             # W: 全局 [8192, 1536], TP=2 每卡 [4096, 1536]
+                                             # q_idx: [2, 128, 4096]
+q_idx = q_idx.unflatten(-1, (H_idx_local, D_idx))
+                                             # [2, 128, 32, 128]
+  </div>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 2: RoPE + Hadamard 旋转 + FP4 模拟</span>
+  <div class="formula-block">
+apply_rotary_emb(q_idx[:, :, :, -64:], freqs_cis)
+q_idx = rotate_activation(q_idx)             # Hadamard 旋转，将信息均匀分散到各维度
+fp4_act_quant(q_idx, block_size=32, inplace=True)
+                                             # FP4 量化模拟（量化后立即反量化，模拟低精度效果）
+  </div>
+  <p>Hadamard 旋转后量化可以<strong>减少量化误差</strong>：旋转将信息均匀分散，避免某些维度的值集中在窄范围内导致量化精度损失。</p>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 3: 计算评分</span>
+  <div class="formula-block">
+# 与压缩 KV 做点积
+index_score = einsum("bshd,btd->bsht", q_idx, kv_cache)
+                                             # q_idx:    [2, 128, 32, 128]
+                                             # kv_cache: [2, cached_len, 128]
+                                             # → [2, 128, 32, cached_len]
+
+# ReLU 截断负分数，乘以可学习的权重投影
+weights = weights_proj(x) × (softmax_scale × H_idx^-0.5)
+                                             # weights_proj: ColumnParallelLinear(7168, 64)
+                                             # TP=2 每卡输出 32 → [2, 128, 32]
+index_score = (relu(index_score) × weights.unsqueeze(-1)).sum(dim=2)
+                                             # [2, 128, cached_len]
+  </div>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 4: Top-k 选择</span>
+  <div class="formula-block">
+topk_idxs = index_score.topk(1024, dim=-1)[1]
+                                             # [2, 128, 1024] — 每个位置选出最相关的 1024 个压缩 KV
+  </div>
+</div>
+
+<!-- ======================== SPARSE ATTN ======================== -->
+<h2 id="sparse-attn" class="section-anchor">稀疏注意力计算</h2>
+
+<p>最终注意力索引 = <strong>滑动窗口 128</strong> + <strong>压缩 KV（HCA/CSA）</strong>：</p>
+
+<div class="formula-block">
+# 滑动窗口: 最近 W=128 个 token
+window_idxs = get_window_topk_idxs(W=128, ...)   # [2, 128, 128]
+
+# 压缩 KV
+if ratio == 4:     # CSA: 用 Indexer 学习选取
+    compress_idxs = indexer(x, qr, start_pos, offset)  # [2, 128, 1024]
+elif ratio == 128: # HCA: 使用全部压缩位置
+    compress_idxs = get_compress_topk_idxs(ratio, ...)  # [2, 128, S//ratio]
+
+# 合并
+topk_idxs = cat([window_idxs, compress_idxs], dim=-1)
+                                             # CSA: [2, 128, 128+1024] = [2, 128, 1152]
+                                             # HCA: [2, 128, 128+S//128]
+</pre>
+
+<p>注意力计算使用 FlashAttention 风格的<strong>在线 softmax</strong>（分块累加，避免 O(N²) 内存）：</p>
+
+<div class="formula-block">
+# 初始化
+acc_o = 0                                     # [H_local, D] = [64, 512]
+scores_max = -inf                             # [64]
+sum_exp = 0                                   # [64]
+
+# 分块处理（每 64 个 KV 位置一块）
+for chunk in topk_idxs.chunks(block_size=64):
+    # 1. 按索引 gather KV
+    kv_chunk = kv[topk_idxs[chunk]]           # [64, 512]
+
+    # 2. 计算注意力分数
+    scores = q @ kv_chunk.T × scale           # [64, 64, 512] × [64, 512].T → [64, 64, 64]
+                                                # scale = 1/sqrt(512)
+
+    # 3. 在线 softmax 更新
+    max_new = max(scores_max, scores.max(dim=-1))
+    correction = exp(scores_max - max_new)
+    scores_normed = exp(scores - max_new)
+
+    acc_o   = acc_o × correction + scores_normed @ kv_chunk
+    sum_exp = sum_exp × correction + scores_normed.sum()
+
+# 4. 加入 attn_sink 偏置
+sum_exp += exp(attn_sink - scores_max)        # attn_sink: [64] 可学习标量
+
+# 5. 归一化
+o = acc_o / sum_exp                           # [2, 128, 64, 512]
+</div>
+
+<dl class="var-list">
+  <dt>attn_sink</dt><dd><code>[H_local]</code> = <code>[64]</code>，每个头一个可学习偏置。防止注意力过度集中在序列开头的 token。</dd>
+  <dt>scale</dt><dd><code>1/sqrt(D)</code> = <code>1/sqrt(512)</code> ≈ 0.0442，缩放因子</dd>
+</dl>
+
+<h3 id="o-proj">O 投影（分组低秩）</h3>
+
+<div class="step">
+  <span class="step-num">Step 1: 反向 RoPE</span>
+  <div class="formula-block">
+apply_rotary_emb(o[:, :, :, -64:], freqs_cis, inverse=True)   # 对输出的 rope 部分做反向旋转
+  </div>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 2: 分组 reshape</span>
+  <div class="formula-block">
+o = o.view(B, S, G_local, -1)               # [2, 128, 64, 512] → [2, 128, 8, 4096]
+                                             # 每 8 个头合并为一组: heads_per_group = H_local/G_local = 64/8 = 8
+                                             # 8 × 512 = 4096
+  </div>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 3: wo_a — 分组低秩压缩</span>
+  <div class="formula-block">
+wo_a_weight = wo_a.weight.view(G_local, R_o, -1)
+                                             # 全局 [G×R_o, H×D//G] = [16384, 4096]
+                                             # TP=2 每卡 [8192, 4096]
+                                             # view → [8, 1024, 4096]
+
+o = einsum("bsgd,grd->bsgr", o, wo_a_weight)
+                                             # o:     [2, 128, 8, 4096]
+                                             # wo_a:  [8, 1024, 4096]
+                                             # →      [2, 128, 8, 1024]
+  </div>
+  <dl class="var-list">
+    <dt>G_local</dt><dd>= 8（TP=2 每卡分组数）</dd>
+    <dt>R_o</dt><dd>= 1024，O 的低秩维度</dd>
+    <dt>H×D//G</dt><dd>= 128×512//16 = 4096，每组输入维度（8 个头的 512 维拼接）</dd>
+  </dl>
+</div>
+
+<div class="step">
+  <span class="step-num">Step 4: wo_b — 恢复到 dim（RowParallel）</span>
+  <div class="formula-block">
+o_flat = o.flatten(2)                        # [2, 128, 8, 1024] → [2, 128, 8192]
+x = wo_b(o_flat)                             # RowParallelLinear(G×R_o, dim)
+                                             # 全局 [G×R_o, dim] = [16384, 7168]
+                                             # TP=2: 输入维度分片，每卡输入 [8192/2, 7168]
+                                             # → output: [2, 128, 7168] + all_reduce
+  </div>
+</div>
+
+<div class="tp-box">
+<strong>wo_a</strong> 是 ColumnParallel: 输出维度分片，每卡 <code>[8192, 4096]</code><br>
+<strong>wo_b</strong> 是 RowParallel: 输入维度分片，每卡输入 <code>4096</code> 维，输出需 all_reduce
+</div>
+
+<!-- ======================== MOE ======================== -->
+<h2 id="moe" class="section-anchor">MoE 混合专家 (Mixture of Experts)</h2>
+
+<div class="card">
+  <div class="card-title">MoE 概览</div>
+  <table>
+    <tr><th>属性</th><th>全局值</th><th>TP=2 每卡</th></tr>
+    <tr><td>路由专家总数</td><td>384</td><td>192（每卡负责 192 个）</td></tr>
+    <tr><td>每 token 激活专家</td><td colspan="2">6 个路由 + 1 个共享 = 7</td></tr>
+    <tr><td>共享专家</td><td colspan="2">1 个（始终激活，不分片）</td></tr>
+    <tr><td>每个专家参数</td><td colspan="2">3 个 Linear: w1[3072,7168], w3[3072,7168], w2[7168,3072]</td></tr>
+    <tr><td>每个专家参数量</td><td colspan="2">(3072×7168)×3 ≈ 66M (FP4 存储 ≈ 16.5 MB)</td></tr>
+  </table>
+</div>
+
+<h3 id="gate">路由门控 (Gate)</h3>
+
+<div class="compare-grid">
+  <div class="card">
+    <div class="card-title">Hash 路由（Layer 0-2）</div>
+    <div class="formula-block">
+indices = tid2eid[input_ids]
+# tid2eid: [V, K] = [129280, 6]
+# input_ids: [B×S] → indices: [B×S, 6]
+    </div>
+    <p>根据 token ID 查表得到 6 个专家 ID，无需计算。确定性路由，避免训练初期路由崩塌。</p>
+  </div>
+  <div class="card">
+    <div class="card-title">Score 路由（Layer 3-60）</div>
+    <div class="formula-block">
+# 计算所有专家的评分
+scores = x_float @ W_gate.T                  # [B×S, 384]
+scores = sqrt(softplus(scores))               # SqrtSoftplus 激活
+
+# Top-k 选择（加上可学习偏置 bias）
+indices = (scores + bias).topk(K=6).indices   # [B×S, 6]
+
+# 计算路由权重
+weights = scores.gather(1, indices)           # [B×S, 6]
+weights = weights / weights.sum(dim=-1)       # 归一化
+weights = weights × route_scale               # ×2.5 缩放
+    </div>
+  </div>
+</div>
+
+<h3 id="expert">专家网络 (Expert) — SwiGLU FFN</h3>
+
+<div class="step">
+  <span class="step-num">每个专家的计算</span>
+  <div class="formula-block">
+# x: [n_tokens, 7168] — 被路由到该专家的所有 token
+# w1: [3072, 7168] (gate), w3: [3072, 7168] (up), w2: [7168, 3072] (down)
+
+gate = w1(x).float()                         # [n_tokens, 3072] — 门控分支
+up  = w3(x).float()                          # [n_tokens, 3072] — 上投影分支
+
+gate = clamp(gate, max=10.0)                 # 数值稳定性
+up   = clamp(up, min=-10.0, max=10.0)
+
+# SwiGLU 激活
+h = silu(gate) × up                          # [n_tokens, 3072]
+#   silu(x) = x × sigmoid(x)
+
+# 乘以路由权重
+h = h × routing_weight                       # [n_tokens, 3072]
+
+# 降维回模型维度
+output = w2(h)                               # [n_tokens, 7168]
+  </div>
+</div>
+
+<h3>MoE 聚合</h3>
+
+<div class="formula-block">
+# 初始化输出
+y = zeros([B×S, 7168], dtype=float32)
+
+# 遍历本卡负责的 192 个专家
+for expert_id in range(192):                 # TP=2: 每卡 192 个
+    mask = (indices == expert_id)             # 找到路由到该专家的 token
+    if mask.sum() == 0: continue
+    token_idx, topk_idx = where(mask)
+    y[token_idx] += expert(x[token_idx], weights[token_idx, topk_idx])
+
+# 跨卡聚合
+all_reduce(y)                                 # TP=2: 两卡结果求和
+
+# 加上共享专家（所有 token 都经过）
+y += shared_expert(x)                         # shared_expert 不分片，完整处理所有 token
+
+output = y.view(B, S, dim)                    # [2, 128, 7168]
+</div>
+
+<div class="tp-box">
+每卡处理 192 个专家。所有卡的结果通过 all_reduce 求和得到最终输出。共享专家不受 TP 影响。
+</div>
+
+<!-- ======================== HC HEAD ======================== -->
+<h2 id="hc-head" class="section-anchor">HC 头 &amp; 输出层</h2>
+
+<h3>HC Head（4→1，简化版）</h3>
+
+<div class="formula-block">
+# x: [2, 128, 4, 7168]
+x_flat = x.flatten(2)                        # [2, 128, 28672]
+rsqrt = 1 / sqrt( mean(x_flat², dim=-1) + eps )
+mixes = Linear(x_flat, hc_head_fn) × rsqrt   # hc_head_fn: [4, 28672]
+                                             # mixes: [2, 128, 4]
+
+pre = sigmoid(mixes × hc_head_scale + hc_head_base) + eps
+                                             # [2, 128, 4]
+
+y = Σ(m=0..3) pre[:,:,m] × x[:,:,m,:]       # [2, 128, 7168]
+</div>
+
+<p>HC Head 是简化版的 HC Pre-Mix：只有 <code>pre</code>（4 个权重），没有 Sinkhorn 归一化和组合矩阵。</p>
+
+<h3>输出 logits</h3>
+
+<div class="formula-block">
+h = RMSNorm(y)                               # [2, 128, 7168]
+logits_local = W_head @ h[:, -1, :].float().T # W_head: [64640, 7168] (TP=2 每卡)
+                                              # h[:, -1, :]: 取最后一个 token → [2, 7168]
+                                              # logits_local: [2, 64640]
+
+all_gather(logits_local)                      # 2 卡拼接 → [2, 129280]
+</div>
+
+<!-- ======================== MTP ======================== -->
+<h2 id="mtp" class="section-anchor">多 Token 预测 (MTP Block)</h2>
+
+<div class="formula-block">
+# 输入:
+#   x: [2, 128, 4, 7168] — 第 61 层输出的隐藏状态
+#   input_ids: [2, 128] — 下一个 token 的 ID
+
+e = embed(input_ids)                          # [2, 128, 7168]
+e = enorm(e)                                  # RMSNorm
+
+x_normed = hnorm(x)                           # RMSNorm，归一化隐藏状态
+
+# 融合: 嵌入投影 + 隐藏状态投影
+x = e_proj(e).unsqueeze(2) + h_proj(x_normed)
+                                              # e_proj(e): [2, 128, 7168] → unsqueeze → [2, 128, 1, 7168]
+                                              # h_proj(x): [2, 128, 4, 7168]
+                                              # 广播相加 → [2, 128, 4, 7168]
+
+# 经过一个完整的 Block（与主 Block 结构相同）
+x = Block.forward(x, start_pos, input_ids)    # [2, 128, 4, 7168]
+
+# HC Head + Norm + Head → logits
+logits = head(x, hc_head_fn, hc_head_scale, hc_head_base, norm)
+                                              # [2, 129280]
+</div>
+
+<!-- ======================== QUANT ======================== -->
+<h2 id="quant" class="section-anchor">量化策略</h2>
+
+<table>
+  <tr><th>组件</th><th>存储格式</th><th>缩放因子</th><th>块大小</th><th>值域</th></tr>
+  <tr><td>激活值</td><td>FP8 (E4M3)</td><td>UE8M0 (2 的幂)</td><td>128</td><td>[-448, 448]</td></tr>
+  <tr><td>注意力权重 (wq_a/wkv/wo_a 等)</td><td>FP8 (E4M3)</td><td>UE8M0</td><td>128×128</td><td>[-448, 448]</td></tr>
+  <tr><td>专家权重 (w1/w2/w3)</td><td>FP4 (E2M1)</td><td>UE8M0</td><td>32</td><td>[-6.0, 6.0]</td></tr>
+  <tr><td>嵌入 / Norm / Gate 参数</td><td>BF16 / FP32</td><td>—</td><td>—</td><td>—</td></tr>
+</table>
+
+<h3>FP8 块量化 (act_quant)</h3>
+
+<div class="formula-block">
+输入: x ∈ BF16, 形状 [*, N]
+块大小: block_size = 128
+FP8 最大值: fp8_max = 448.0
+
+for each block of 128 elements:
+    amax = max(|x_block|)                     # 块内最大绝对值
+    scale = amax / 448.0                      # 确定缩放因子
+    if ue8m0_mode:
+        scale = pow2(ceil(log2(scale)))        # 缩放到最近的 2 的幂 (E8M0)
+    y_block = clamp(x_block / scale, -448, 448)  # 量化到 FP8 范围
+
+# inplace=True 时: 量化后立即反量化回 BF16 (QDQ，模拟量化效果)
+# y_block = cast_to_bf16( cast_to_fp8(x/scale) ) × scale
+
+输出: y [*, N] (FP8 或 QDQ 后的 BF16), scales [*, N//128] (E8M0)
+</div>
+
+<h3>FP8×FP8 GEMM (fp8_gemm)</h3>
+
+<div class="formula-block">
+C[M,N] = Σ_k A_fp8[m,k] × B_fp8[n,k] × scale_a[m,k//128] × scale_b[n//128,k//128]
+
+# A: [M, K] FP8,  scale_a: [M, K//128]    — 激活缩放，K 维每 128 一个
+# B: [N, K] FP8,  scale_b: [N//128, K//128] — 权重缩放，128×128 块级
+
+# 分块计算 (32×128×128):
+#   1. C_local = A_block × B_block^T      (FP8 Tensor Core)
+#   2. C_accum += C_local × scale_a × scale_b  (FP32 精度校正)
+#   4 级流水线，充分利用内存带宽
+</div>
+
+<h3>FP8×FP4 GEMM (fp4_gemm)</h3>
+
+<div class="formula-block">
+C[M,N] = Σ_k A_fp8[m,k] × B_fp4[n,k] × scale_a[m,k//128] × scale_b[n,k//32]
+
+# B 存储为 [N, K//2] — 两个 FP4 值打包为 1 字节
+# 分块计算 (32×128×32):
+#   1. B_fp4 → B_fp8 (通过 FP32 中转)
+#   2. C_local = A_block × B_block^T      (FP8×FP8 Tensor Core)
+#   3. C_accum += C_local × scale_a × scale_b
+#   2 级流水线
+</div>
+
+<!-- ======================== LAYER TYPES ======================== -->
+<h2 id="layer-types" class="section-anchor">层类型分类</h2>
+
+<p>61 层 + 1 MTP 块按路由方式和压缩比分为 5 种类型：</p>
+
+<table>
+  <tr><th>类型</th><th>层 ID</th><th>路由</th><th>ratio</th><th>Indexer</th><th>说明</th></tr>
+  <tr><td><code>hash_hca</code></td><td>0, 1</td><td>Hash</td><td>128</td><td>无</td><td>哈希路由 + 高压缩</td></tr>
+  <tr><td><code>hash_csa</code></td><td>2</td><td>Hash</td><td>4</td><td>有</td><td>哈希路由 + 低压缩 + 索引器</td></tr>
+  <tr><td><code>score_hca</code></td><td>3, 5, 7, ..., 59</td><td>Score</td><td>128</td><td>无</td><td>评分路由 + 高压缩 (29 层)</td></tr>
+  <tr><td><code>score_csa</code></td><td>4, 6, 8, ..., 58</td><td>Score</td><td>4</td><td>有</td><td>评分路由 + 低压缩 + 索引器 (29 层)</td></tr>
+  <tr><td><code>mtp_swa</code></td><td>61</td><td>Score</td><td>0</td><td>无</td><td>纯滑动窗口 (MTP Block)</td></tr>
+</table>
+
+<div class="card">
+  <div class="card-title">compress_ratios 数组（61 个值）</div>
+  <pre>[128, 128, 4, 128, 4, 128, 4, 128, 4, ..., 128, 4, 0]
+ Layer: 0    1   2   3   4   5   6   7   8  ...  59  60</pre>
+  <p>前 3 层用 Hash 路由确保训练初期路由稳定，后续 58 层用 Score 路由实现精细选择。HCA 和 CSA 交替出现，每层选择不同的注意力策略。</p>
+</div>
+
+<!-- ======================== SUMMARY ======================== -->
+<h2 style="margin-top:48px;">总结：一个 token 的完整旅程</h2>
+
+<div class="card" style="border-color:var(--accent); border-width:2px;">
+<pre>
+token_id (整数)
+  │  ParallelEmbedding: 查表得到 7168 维向量
+  ▼
+[7168] → unsqueeze+repeat → [4, 7168] (4 份 HC 副本)
+  │
+  │  ×61 层，每层:
+  │    HC Pre:  [4, 7168] → [7168]        (Sinkhorn 加权求和)
+  │    RMSNorm: [7168]
+  │    Q 投影:  [7168] → [1536] → [64, 512]  (低秩 + ColumnParallel)
+  │    KV 投影: [7168] → [512]                (共享压缩)
+  │    稀疏注意力: Q × KV → [64, 512]         (滑动窗口 + 压缩 KV)
+  │    O 投影:  [64, 512] → [8, 1024] → [7168] (分组低秩 + RowParallel)
+  │    HC Post: [7168] → [4, 7168]         (恢复 4 份)
+  │    HC Pre:  [4, 7168] → [7168]
+  │    RMSNorm: [7168]
+  │    Gate:    [7168] → 6 个专家 ID + 权重
+  │    Expert×6 + Shared: SwiGLU → [7168]
+  │    HC Post: [7168] → [4, 7168]
+  │
+  ▼
+HC Head: [4, 7168] → [7168]               (sigmoid 加权求和)
+  │  RMSNorm → ParallelHead
+  ▼
+[129280] logits → softmax → 概率分布 → 下一个 token
+</pre>
+</div>
+
+<div style="text-align:center; margin:30px 0; color:var(--text-dim); font-size:0.85em;">
+  <p>基于 DeepSeek V4 Pro 推理代码 (<code>inference/model.py</code>, <code>kernel.py</code>) 精确标注，以 TP=2 为例。</p>
+</div>
+
+</body>
+</html>
