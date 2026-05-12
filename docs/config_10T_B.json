@@ -7,7 +7,16 @@
     // [B] 61 -> 96 (x1.57): 加深;96=2^5*3,PP=2/3/4/6/8/12/16/24/32 都能整除
     "n_layers": 96,
     "n_hash_layers": 3,
-    "n_heads": 128,
+    // [B] 128 -> 256 (x2): 翻倍 query 头数,提升 attention 表达力;TP=8/16/32 下都能整除(32/16/8 头/卡)。
+    // 仅影响 wq_b(参数公式 = q_lora_rank × n_heads × head_dim):
+    //   Δwq_b/层  = q_lora_rank × head_dim × Δn_heads = 2048 × 512 × 128 = 134.22M
+    //   全模型 Δ  = 134.22M × (96 主层 + 1 MTP) ≈ 13.02B
+    //   总参      : ~10.04T → ~10.05T (+0.13%,可视为持平)
+    //   激活参    : ~100B  → ~113B   (+13%,attention 全量激活)
+    // 不影响参数:wkv(MQA 单头 KV)、wo_a/wo_b(以 group 而非 head 为粒度)、MoE / Indexer
+    // 计算量影响:wq_b GEMM 翻倍(N: 65536 → 131072);sparse_attn 翻倍(Q tensor [B,S,256,512])
+    // 带宽影响  :KV cache 不变(MQA 仍单头),但每个 KV head 被 256 个 query head 共享,带宽压力上升
+    "n_heads": 256,
     // [B] 384 -> 1024 (x2.67): 中等幅度扩专家数,落在 V3/V4 验证过的量级;1024 易被 EP 整除
     "n_routed_experts": 1024,
     "n_shared_experts": 1,
