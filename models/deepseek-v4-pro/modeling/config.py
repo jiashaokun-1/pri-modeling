@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Tuple
+
+
+def _strip_jsonc_comments(text: str) -> str:
+    """Strip // line comments so configs can carry inline annotations."""
+    return re.sub(r"^\s*//.*$", "", text, flags=re.MULTILINE)
 
 
 @dataclass
@@ -51,7 +57,7 @@ class ModelConfig:
     @staticmethod
     def from_json(path: str) -> ModelConfig:
         with open(path) as f:
-            d = json.load(f)
+            d = json.loads(_strip_jsonc_comments(f.read()))
         return ModelConfig(
             vocab_size=d["vocab_size"],
             dim=d["dim"],

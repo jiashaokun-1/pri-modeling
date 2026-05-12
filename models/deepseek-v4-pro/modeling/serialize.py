@@ -154,14 +154,15 @@ def _flops_formula(op) -> str:
 
     # Sinkhorn
     if st == "sinkhorn":
-        if op.outputs:
+        if op.outputs and n:
             shape = op.outputs[0].shape
-            if len(shape) >= 2 and shape[-1] == shape[-2]:
-                hc = shape[-1]
-                bs = n // (hc * hc) if hc else 0
-                base = f"20×4×(B×S)×hc² = 20×4×{bs}×{hc}²"
-                ts_str = _tokens_scale_str(op, 20 * 4 * bs * hc * hc, count)
-                return base + count_str + ts_str
+            # Stored shape is [B*S, hc_mult] or [B, S, hc_mult]; last dim = hc_mult
+            hc = shape[-1]
+            bs = n // hc if hc else 0
+            base_val = 20 * 4 * bs * hc * hc
+            base = f"20×4×(B×S)×hc² = 20×4×{bs}×{hc}²"
+            ts_str = _tokens_scale_str(op, base_val, count)
+            return base + count_str + ts_str
         return "iters×4×n×hc_mult²"
 
     # Elementwise ops
