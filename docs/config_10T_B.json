@@ -1,0 +1,41 @@
+{
+    "vocab_size": 129280,
+    // [B] 7168 -> 8192 (x1.14): 拓宽隐藏维;8192=128*64,FP8/FP4 kernel tiling 友好,且能被常见 TP rank 整除
+    "dim": 8192,
+    // [B] 3072 -> 4096 (x1.33): 配合专家数和深度,小幅加宽专家;4096=128*32,FP4 K-tile (32) 对齐
+    "moe_inter_dim": 4096,
+    // [B] 61 -> 96 (x1.57): 加深;96=2^5*3,PP=2/3/4/6/8/12/16/24/32 都能整除
+    "n_layers": 96,
+    "n_hash_layers": 3,
+    "n_heads": 128,
+    // [B] 384 -> 1024 (x2.67): 中等幅度扩专家数,落在 V3/V4 验证过的量级;1024 易被 EP 整除
+    "n_routed_experts": 1024,
+    "n_shared_experts": 1,
+    "n_activated_experts": 6,
+    "score_func": "sqrtsoftplus",
+    "route_scale": 2.5,
+    "swiglu_limit": 10.0,
+    // [B] 1536 -> 2048 (x1.33): Q 低秩跟随 dim 同步放大,保持 Q 投影的有效容量比例
+    "q_lora_rank": 2048,
+    "head_dim": 512,
+    "rope_head_dim": 64,
+    "o_groups": 16,
+    "o_lora_rank": 1024,
+    "window_size": 128,
+    "original_seq_len": 65536,
+    "rope_theta": 10000,
+    "rope_factor": 16,
+    "beta_fast": 32,
+    "beta_slow": 1,
+    "index_n_heads": 64,
+    "index_head_dim": 128,
+    "index_topk": 1024,
+    "hc_mult": 4,
+    "hc_sinkhorn_iters": 20,
+    "dtype": "fp8",
+    "scale_fmt": "ue8m0",
+    "expert_dtype": "fp4",
+    "compress_rope_theta": 160000,
+    // [B] 62 项 -> 97 项: 跟随 n_layers 扩展;规则 = [128,128,4] + (i=3..95: 奇->128, 偶->4) + [0]
+    "compress_ratios": [128, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 0]
+}

@@ -20,17 +20,21 @@ python -m modeling.cli --config inference/config.json --batch-size 4 --seq-len 4
 
 # JSON dump (for downstream tooling)
 python -m modeling.cli --config inference/config.json --batch-size 2 --seq-len 128 --output json > graph.json
+
+# Excel dump → outputs/<model>-excel.xlsx (override dir with --output-dir)
+python -m modeling.cli --config inference/config.json --batch-size 4 --seq-len 4096 \
+    --tp 8 --ep 8 --direction both --output excel
 ```
 
-`--direction` ∈ `forward | backward | both`, `--output` ∈ `text | json | summary`. `--ep 0` means EP follows TP. Supported parallel knobs: `--tp`, `--dp`, `--pp`, `--ep`.
+`--direction` ∈ `forward | backward | both`, `--output` ∈ `text | json | summary | excel`. `--ep 0` means EP follows TP. Supported parallel knobs: `--tp`, `--dp`, `--pp`, `--ep`. With `--output excel`, the filename is fixed to `<model>-excel.xlsx` (model name = parent dir of `--config`); `--direction both` produces 4 sheets (Operators + Summary × forward/backward).
 
-There is no test suite, lint config, or build step — this is a single-CLI Python tool with one runtime dep (`torch >= 2.1`). The `inference/requirements.txt` lists `tilelang` etc., but **the modeling tool deliberately avoids these** by stubbing kernels (see below).
+There is no test suite, lint config, or build step — this is a single-CLI Python tool with one runtime dep (`torch >= 2.1`). `--output excel` additionally needs `openpyxl >= 3.1`. The `inference/requirements.txt` lists `tilelang` etc., but **the modeling tool deliberately avoids these** by stubbing kernels (see below).
 
 ## Top-level layout
 
 - `models/deepseek-v4-pro/inference/` — **read-only** reference: the actual DeepSeek V4 inference code (`model.py`, `kernel.py`, `convert.py`, `generate.py`, `config.json`). The modeling tool imports `inference.model` to instantiate the network for tracing. Don't edit this to make modeling work — fix the modeling layer instead.
 - `models/deepseek-v4-pro/modeling/` — the modeling tool (CLI, tracer, graph IR, parallel transforms).
-- `docs/` — architecture & kernel notes (`deepseek_v4_architecture.md`, `deepseek_v4_kernel_analysis.md`). Authoritative source for per-operator FLOPs targets that the tracer is validated against.
+- `docs/` — architecture & kernel notes (`deepseek_v4_architecture.md`, `deepseek_v4_kernel_analysis.md`, `deepseek_v4_fused_ops.md`). Authoritative source for per-operator FLOPs targets that the tracer is validated against. `deepseek_v4_fused_ops.md` specifically explains the two-layer "fused op" model — TileLang kernels in `inference/kernel.py` ↔ pattern matches in `tracer._group_aten_nodes()` — and is the right reference when adding a new fused-op pattern.
 - `plans/deepseek_v4_modeling_plan.md` — design rationale for the modeling tool.
 
 ## Architecture: how a graph gets built
@@ -48,7 +52,7 @@ The pipeline (driven by `cli.py` → `forward.py` → `tracer.py`):
 6. **`parallel.apply_parallel()`** rewrites GEMM shapes/FLOPs by parallel kind and inserts comm ops. Column-parallel set: `wq_b`, `wo_a`, `indexer_wq_b`, `indexer_proj`. Row-parallel set: `wo_b`. PP adds `pp_send_*`/`pp_recv_*` at stage boundaries (volume = `B·S·hc_mult·dim·2 bytes`, since hidden state has `hc_mult=4` copies).
 7. **`backward.build_backward_graph()`** mirrors forward in reverse topo order; each GEMM `Y=X@W` becomes two backward GEMMs (`grad_X`, `grad_W`), giving the documented ~2× forward FLOPs.
 
-Output formatting lives in `serialize.py` (text table / JSON / summary).
+Output formatting lives in `serialize.py` (text table / JSON / summary / Excel via `openpyxl`).
 
 ## Layer-type dedup model
 

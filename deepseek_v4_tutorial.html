@@ -546,11 +546,67 @@ flowchart LR
 </div>
 
 <div class="note" style="margin-top:8px">
+<strong>图中三个米黄椭圆 KV cache 详细说明：</strong>
+<p style="margin:4px 0 6px 0">这是整个 Attention 子层最容易混淆的地方 — 同一层里居然有 <em>三份</em> KV cache，每份用途、形状、量化格式都不同。下表把它们摊开对照：</p>
+
+<table>
+<thead><tr><th>缓存</th><th>来自哪里</th><th>形状（每 token）</th><th>量化</th><th>Hadamard</th><th>谁来读它</th><th>作用</th></tr></thead>
+<tbody>
+<tr>
+  <td><code class="inline">win_cache</code></td>
+  <td>主 attention 的 <code class="inline">wkv</code> 直接产出（不压缩）</td>
+  <td>head_dim=512<br/>（MQA 共享单头）</td>
+  <td>前 448 维 FP8（block=64），后 64 维 BF16（带 RoPE）</td>
+  <td>否</td>
+  <td>Window Attention（图中 WA）</td>
+  <td>覆盖最近 <code class="inline">window_size=128</code> 个 token 的"原始"KV，给滑窗注意力用</td>
+</tr>
+<tr>
+  <td><code class="inline">cmp_cache</code></td>
+  <td>主 Compressor（图中 CMP 子图）输出</td>
+  <td>head_dim=512<br/>（每 ratio 个 token 压成 1 个）</td>
+  <td>FP8（block=64，前 448 维）</td>
+  <td>否</td>
+  <td>Sparse / Compress Attention（图中 SCA）</td>
+  <td>给 sparse attention 用的"压缩 KV"。被 Indexer 选中的 top-k 个位置就是从这里取 K/V 做 attention 输出</td>
+</tr>
+<tr>
+  <td><strong style="color:#92400e"><code class="inline">cmp_li_cache</code></strong></td>
+  <td><strong>Indexer 内部</strong>的 Compressor（图中 LIComp 子图，<code class="inline">Indexer.compressor</code>）输出</td>
+  <td><strong>head_dim=128</strong><br/>（per token 压缩后）</td>
+  <td><strong>FP4</strong>（block=32，rotate=True 分支）</td>
+  <td><strong>是</strong>（rotate_activation）</td>
+  <td>仅 Lightning Indexer 的 BatchMatMul（图中 BMM）</td>
+  <td><strong>只用于打分选 top-k，不参与最终 attention 输出</strong>。Indexer 计算 <code class="inline">q · K^T</code> 时，K 就来自这里</td>
+</tr>
+</tbody>
+</table>
+
+<div class="tip" style="margin-top:8px">
+<strong>📌 重点：<code class="inline">cmp_li_cache</code> 是什么、为什么要单独存一份？</strong>
+<ul class="tight">
+  <li><strong>名字解读</strong>：<code class="inline">cmp_li_cache</code> = <strong>cmp</strong>ressed <strong>L</strong>ightning <strong>I</strong>ndexer <strong>cache</strong>。它和 <code class="inline">cmp_cache</code> 一字之差（多了 <code class="inline">li</code>），就是"<em>Indexer 的</em>压缩 KV cache"，区别于<em>主 attention 的</em><code class="inline">cmp_cache</code>。</li>
+  <li><strong>它是被谁创建的？</strong>看 <code class="inline">model.py:398-399</code>，<code class="inline">Indexer.__init__</code> 里直接 new 了一个独立的 <code class="inline">Compressor(args, ratio, head_dim=128, rotate=True)</code> 和 <code class="inline">self.kv_cache</code>。然后在 <code class="inline">forward</code> 第 408-409 行把这个 buffer 注入到内部 Compressor：<code class="inline">self.compressor.kv_cache = self.kv_cache</code>。所以 <code class="inline">cmp_li_cache</code> 实际上是 <code class="inline">Indexer.kv_cache</code>，被 Indexer 内部的 Compressor 写入、又被 Indexer 自己的 einsum 读出。</li>
+  <li><strong>为什么 head_dim=128 而不是 512？</strong>主 attention 用的是 <code class="inline">head_dim=512</code>（含 64 维 RoPE），承担最终 attention 输出的精度负担；而 Indexer 只是<em>打分</em>，128 维已足够区分 top-k vs 非 top-k，省了 4× 的存储和 GEMM 计算。</li>
+  <li><strong>为什么必须 FP4 + Hadamard？</strong>看 <code class="inline">Compressor.forward</code> 末尾的 <code class="inline">if self.rotate</code> 分支：先 <code class="inline">rotate_activation</code>（Hadamard 旋转），再 <code class="inline">fp4_act_quant</code>。Hadamard 的作用是把数值打散到所有通道，让 FP4 的 32 元素 block 量化误差最小化（参见 5.7 节"Hadamard 预处理"）。Indexer 自己的 Q 也走同样流程（图中 LHd → LFQ），保证 Q/K 的量化对齐。</li>
+  <li><strong>它存在哪、占多少显存？</strong>内存中是 <code class="inline">[B_max, S_max // ratio, 128]</code>，FP4 即 0.5 byte/elem。例如 B=1, S_max=128K, ratio=4，单层只占 <code class="inline">1 × 32K × 128 × 0.5 ≈ 2 MB</code>，相比 <code class="inline">cmp_cache</code>（FP8, 512 维）的 16 MB 可以忽略。</li>
+  <li><strong>为什么 HCA 层（ratio=128）没有它？</strong>HCA 层的 top-k 由 <code class="inline">get_compress_topk_idxs</code> 用 hash 直接确定（不需要"学"），所以整个 Lightning Indexer + 它的内部 Compressor 都被砍掉，<code class="inline">cmp_li_cache</code> 也就不存在。</li>
+</ul>
+</div>
+
+<p style="margin-top:6px"><strong>三个 cache 的数据流总结</strong>（再对照一次顶部的 mermaid 图）：</p>
+<pre style="font-size:12px;background:#fafafa;padding:8px;border-radius:4px;border:1px solid #e5e7eb">input_x ─┬─→ wkv (主)        ─→ FQ ──→ <span style="color:#92400e">win_cache</span>     ─→ WA  (滑窗，最近 128 token)
+         ├─→ Compressor (主) ─→ CDQ ─→ <span style="color:#92400e">cmp_cache</span>     ─→ SCA (top-k 选中后做 attention)
+         └─→ Indexer.Compressor ─→ <span style="color:#92400e">cmp_li_cache</span> ─→ BMM (Q·K^T 打分，输出 top-k 索引给 SCA)
+                                            ↑ FP4 + Hadamard，只做打分</pre>
+</div>
+
+<div class="note" style="margin-top:8px">
 <strong>三类层的差异：</strong>
 <ul class="tight">
-  <li><span class="shape">CSA 层</span>（ratio=4）：图中所有模块都启用 — Compressor + Compressor(LI) + LightningIndexer + 滑窗</li>
-  <li><span class="shape">HCA 层</span>（ratio=128）：去掉 LightningIndexer + Compressor(LI)，topk_idxs 由 <code class="inline">get_compress_topk_idxs</code> 直接给出（确定性映射）</li>
-  <li><span class="shape">SWA 层</span>（ratio=0，最后一层 + MTP）：去掉所有 Compressor，只剩窗口 KV</li>
+  <li><span class="shape">CSA 层</span>（ratio=4）：图中所有模块都启用 — Compressor + Compressor(LI) + LightningIndexer + 滑窗，三份 cache 都存在</li>
+  <li><span class="shape">HCA 层</span>（ratio=128）：去掉 LightningIndexer + Compressor(LI)，topk_idxs 由 <code class="inline">get_compress_topk_idxs</code> 直接给出（确定性映射），<strong>没有 <code class="inline">cmp_li_cache</code></strong></li>
+  <li><span class="shape">SWA 层</span>（ratio=0，最后一层 + MTP）：去掉所有 Compressor，只剩 <code class="inline">win_cache</code></li>
 </ul>
 </div>
 
@@ -1237,103 +1293,464 @@ return o</pre>
 <!-- =================== Module: Compressor =================== -->
 <section id="m-comp">
 <div class="module attn">
-  <h4>⑥ Compressor — KV 压缩器（HCA / CSA 共用）</h4>
-  <p><strong>用途：</strong>把每 <code class="inline">ratio</code> 个连续 token 的隐状态压缩成 1 条压缩 KV。
-  论文公式 (9)–(12)。这是 V4 让长上下文 KV cache 变小的关键。</p>
+  <h4>⑥ Compressor — KV 压缩器（深度详解）</h4>
 
-  <p><strong>两种模式：</strong></p>
-  <ul class="tight">
-    <li><span class="shape">ratio=128</span> (HCA, 重压缩)：每 128 个 token 压成 1 条，不带 overlap，配合稠密 attention</li>
-    <li><span class="shape">ratio=4</span> (CSA, 压缩 + 稀疏)：每 4 个 token 压成 1 条，overlap=True，配合 Indexer 选 top-k</li>
-  </ul>
+  <p><strong>这一步的目标：</strong>把长度为 $S$ 的隐状态序列 $x \in \mathbb{R}^{B\times S\times d}$ "<em>分组打包</em>"成 $S/m$ 条压缩 KV，其中 $m$ 是 <code class="inline">compress_ratio</code>。这样后面 attention 可以"看一条压缩 KV 等价于看 $m$ 个原 token 的加权平均"，KV cache 容量直接缩小 $m$ 倍。</p>
+
+  <p>论文 §2.3.1 公式 (9)–(12)。下面分 9 小步彻底讲清楚（含每个下标含义、为什么是 channel-wise 的 softmax、overlap 是怎么"前后块拼接"的、以及一个具体的 8→2 数值例子）。</p>
 
   <div class="row">
-    <div class="box in"><div class="ttl">输入</div>x: <span class="shape">[B, S, d]</span></div>
-    <div class="box out"><div class="ttl">输出（压缩进 self.kv_cache）</div>kv: <span class="shape">[B, S/ratio, D_h=512]</span></div>
+    <div class="box in">
+      <div class="ttl">输入</div>
+      <code>x</code>: <span class="shape">[B, S, d=7168]</span>（隐状态）<br>
+      <code>start_pos</code>: int（prefill=0，decode=当前位置）
+    </div>
+    <div class="box out">
+      <div class="ttl">输出</div>
+      <code>kv</code>: <span class="shape">[B, S/m, D_h=512]</span>（写进 <code class="inline">self.kv_cache</code>，是 MQA 单头共享 KV）
+    </div>
   </div>
 
-  <h4>计算流程（论文 §2.3.1）</h4>
-  <p><strong>Step 1 — 双流投影</strong>（FP32 Linear，无切分）：</p>
-  <p>$$ C^a = x W^{aKV},\quad C^b = x W^{bKV} \quad \in \mathbb{R}^{B \times S \times c}\,(c = \text{coff} \cdot D_h) $$</p>
-  <p>$$ Z^a = x W^{aZ},\quad Z^b = x W^{bZ} \quad \text{(scoring weights)} $$</p>
-  <p>对应代码：<code class="inline">self.wkv = Linear(d, coff·D_h, FP32)</code> 输出 <em>2 组</em>（前后各 D_h 维）。<code class="inline">coff = 1+overlap = 2</code> 当 ratio=4。</p>
+  <h5>6.1 两种模式 + 三个角色</h5>
+  <table>
+  <tr><th>层类型</th><th>$m$ (ratio)</th><th>overlap</th><th>rotate</th><th>量化</th><th>用途</th></tr>
+  <tr><td>HCA 主 Compressor</td><td>128</td><td>False</td><td>False</td><td>FP8</td><td>给 Attention 主路径用：把整段 KV 压成超稠密的 $S/128$ 条</td></tr>
+  <tr><td>CSA 主 Compressor</td><td>4</td><td>True</td><td>False</td><td>FP8</td><td>给 Attention 主路径用：每 4 个 token 压一条 + overlap 让边界平滑</td></tr>
+  <tr><td>CSA Indexer 内置 Compressor</td><td>4</td><td>True</td><td>True</td><td>FP4</td><td>给 Indexer 评分用，<strong>不</strong>给主 attention 用，head_dim=128 而非 512</td></tr>
+  </table>
+  <p>下文公式以 ratio=4, overlap=True, rotate=False 为主线（CSA 主 Compressor），其它情况是它的特例。</p>
 
-  <p><strong>Step 2 — 加权 softmax 池化</strong>（论文公式 11–12）：</p>
-  <p>$$ S = \text{Softmax}_{\text{row}}\bigl([Z^a + B^a;\,Z^b + B^b]\bigr) $$</p>
-  <p>$$ C_i^{\text{Comp}} = \sum_{j} S_j \odot C_j \quad \in \mathbb{R}^{D_h} $$</p>
-  <p>$B^a, B^b$ 是 <code class="inline">self.ape</code> 可学习位置偏置 ([ratio, coff·D_h])。Softmax 沿 <strong>组内 m 个 token 维度</strong>归一化，使得每个压缩条目是 m 个 token 的可学习加权平均。</p>
+  <h5>6.2 变量含义（务必看清下标）</h5>
+  <table>
+  <tr><th>符号</th><th>含义</th><th>取值/形状</th></tr>
+  <tr><td>$b$</td><td>batch 索引</td><td>$0 \le b < B$</td></tr>
+  <tr><td>$t$</td><td>原序列里的 token 位置（"小 t"）</td><td>$0 \le t < S$</td></tr>
+  <tr><td>$g$</td><td>压缩后的"块索引"（"大 G"）</td><td>$0 \le g < S/m$</td></tr>
+  <tr><td>$p$</td><td>块内位置（"position within group"），<strong>取值范围 $[0, m)$ 或 overlap 时 $[0, 2m)$</strong></td><td>$0 \le p < m$（无 overlap）<br>$0 \le p < 2m$（有 overlap）</td></tr>
+  <tr><td>$c$</td><td>通道（channel）索引，即 head_dim 维度的下标</td><td>$0 \le c < D_h = 512$</td></tr>
+  <tr><td>$m$（即 ratio）</td><td>压缩比，几个原 token 压成一条</td><td>$m=4$ 或 $128$</td></tr>
+  <tr><td>$D_h$</td><td>压缩后单条 KV 的维度（共享 KV，等于 head_dim）</td><td>512</td></tr>
+  <tr><td>$\text{coff}$</td><td>"通道倍数"，无 overlap 时 1，有 overlap 时 2</td><td>$\text{coff} = 1 + \text{overlap}$</td></tr>
+  <tr><td>$C^{\text{kv}}_{b,t,c}$</td><td>"内容流"投影，<code class="inline">wkv(x)</code> 的输出</td><td>$\in \mathbb{R}^{B\times S\times \text{coff}\cdot D_h}$</td></tr>
+  <tr><td>$Z^{\text{gate}}_{b,t,c}$</td><td>"门控流"投影（评分 logit），<code class="inline">wgate(x)</code> 的输出</td><td>$\in \mathbb{R}^{B\times S\times \text{coff}\cdot D_h}$</td></tr>
+  <tr><td>$A_{p,c}$</td><td>可学习位置偏置（每"块内位置"和"通道"一个标量）</td><td><code class="inline">self.ape</code>: $[m, \text{coff}\cdot D_h]$，FP32</td></tr>
+  <tr><td>$S^{\text{w}}_{b,g,p,c}$</td><td>归一化后的"压缩权重"（每条压缩 KV 的每个通道独立的 softmax）</td><td>对每个 $(b,g,c)$，$\sum_p S^{\text{w}}_{b,g,p,c}=1$</td></tr>
+  <tr><td>$\text{kv}^{\text{out}}_{b,g,c}$</td><td>第 $g$ 条压缩 KV 的第 $c$ 个通道（最终输出）</td><td>$\in \mathbb{R}^{B\times (S/m)\times D_h}$</td></tr>
+  </table>
 
-  <p><strong>Step 3 — Norm + RoPE + 量化</strong>：</p>
-  <pre>kv = self.norm(kv)                                # RMSNorm(D_h=512)
-apply_rotary_emb(kv[..., -64:], freqs_cis)        # RoPE on rope dims
-if self.rotate:                                   # Indexer 自带的 compressor 走此分支
-    kv = rotate_activation(kv)                    # 快速 Hadamard 变换
-    fp4_act_quant(kv, block=32, inplace=True)
-else:                                             # Attention 主路径
-    act_quant(kv[..., :-64], block=64, inplace=True)  # FP8 仿真</pre>
+  <div class="tip">
+  <strong>3 个最容易混的下标：</strong>
+  <ul class="tight">
+    <li>$t$ 是<em>原</em>序列 token，范围 $[0, S)$；$g$ 是<em>压缩后</em>块号，范围 $[0, S/m)$；二者通过 $t = g\cdot m + p$ 关联。</li>
+    <li>$p$ 是块内偏移，<strong>有 overlap 时范围加倍</strong>（$[0, 2m)$）—— 因为每个块要"看自己 + 上一块"共 $2m$ 个位置。</li>
+    <li>$c$ 是通道，<strong>每个通道独立做 softmax</strong>（不是常见的"每个 token 一个权重"，而是"每个 token 对每个通道一个权重"）。后面会重点解释这个反直觉的设计。</li>
+  </ul>
+  </div>
 
-  <h4>TP 处理</h4>
-  <p>Compressor 全部 <strong>不切分</strong>。它产出的是共享 KV（MQA 单头），所有 attention 头共用，因此每卡都要算完整一份。</p>
+  <h5>6.3 双流投影（FP32 Linear，无 TP 切分）</h5>
+  <p>对每个原 token $x_{b,t} \in \mathbb{R}^d$，用<strong>两套独立权重</strong>同时投影：</p>
+  <p>$$ \underbrace{C^{\text{kv}}_{b,t} = x_{b,t} W^{\text{wkv}}}_{\text{内容流：被压缩的"值"}} \qquad \underbrace{Z^{\text{gate}}_{b,t} = x_{b,t} W^{\text{wgate}}}_{\text{门控流：决定怎么加权}} $$</p>
+  <p>$W^{\text{wkv}}, W^{\text{wgate}} \in \mathbb{R}^{d \times \text{coff}\cdot D_h}$，对应代码里的 <code class="inline">self.wkv</code> 与 <code class="inline">self.wgate</code>。两者维度都是 $\text{coff}\cdot D_h$，<strong>FP32 精度</strong>（精度敏感，数值差一点，topk 选错就是另一组 KV）。</p>
+  <p>有 overlap 时输出维度是 $2 D_h = 1024$；前 $D_h$ 通道留给"上一块的尾巴"，后 $D_h$ 通道留给"当前块的内容"。下一步 6.4 会展开。</p>
+
+  <h5>6.4 块化（unflatten）+ 加位置偏置</h5>
+  <p>把 $S$ 维 reshape 成 $(S/m, m)$，得到"块号 × 块内位置"两层维度：</p>
+  <p>$$ C^{\text{kv}} \in \mathbb{R}^{B\times (S/m)\times m\times \text{coff}\cdot D_h},\qquad Z^{\text{gate}} \to Z^{\text{gate}} + A $$</p>
+  <p>其中位置偏置 $A_{p,c}$ 按"块内位置"广播加到 $Z^{\text{gate}}$ 上（每块开头/中间/末尾的 token 学到不同偏置，可以体现"块内顺序信息"）。代码：<code class="inline">score = score.unflatten(1, (-1, ratio)) + self.ape</code>。</p>
+
+  <h5>6.5 overlap_transform — overlap=True 时的"前后块拼接"</h5>
+  <p>这是 ratio=4 模式独有的一步，初学者最容易迷糊。先回顾意图：</p>
+  <p><strong>问题：</strong>如果每 4 个 token 严格独立压成 1 条，token 3 和 token 4 在边界两侧，可能"被强行分开"，丢失邻接信息。</p>
+  <p><strong>解法：</strong>让每条压缩 KV 不只看自己这 $m=4$ 个 token，<strong>也看上一块的 $m=4$ 个 token</strong>，softmax 在这 $2m=8$ 个位置之间分配。但又不想让前后两块的内容混淆，所以前后块用<em>不同的通道半区</em>来贡献。</p>
+
+  <p><strong>具体做法</strong>（<code class="inline">overlap_transform</code>，model.py:307）：把 $[B, G, m, 2D_h]$ 重排为 $[B, G, 2m, D_h]$：</p>
+  <pre>new[:, :,    0:m, 0:D_h] = old[:, prev_g, :, 0:D_h]   # 前 m 个位置 = 上一块的 wkv 前半通道
+new[:, :,    m:2m, 0:D_h] = old[:,    g,   :, D_h:2D_h]  # 后 m 个位置 = 当前块的 wkv 后半通道
+                                                            # （第 0 块的"上一块部分"填 0 / score 填 -inf）</pre>
+  <p>结果：每个块在通道 $c$ 上看到 $2m$ 个候选 token：</p>
+  <p>$$ \tilde C^{\text{kv}}_{b,g,p,c} = \begin{cases} C^{\text{kv}}_{b,(g-1)m + p,\, c} & 0 \le p < m \quad \text{（来自前块）}\\ C^{\text{kv}}_{b,gm + (p-m),\, D_h+c} & m \le p < 2m \quad \text{（来自当前块的后半通道）} \end{cases} $$</p>
+  <p>$\tilde Z^{\text{gate}}$ 同理（前块取前半通道，当前块取后半通道）。第 0 块没有"前块"，对应位置 score 填 $-\infty$，softmax 自动归零。</p>
+
+  <h5>6.6 通道维 softmax + 加权求和（核心数学步）</h5>
+  <p>这是整个 Compressor 最反直觉的一步：<strong>每个通道独立 softmax</strong>。</p>
+  <p>$$ S^{\text{w}}_{b,g,p,c} \;=\; \frac{\exp\bigl(\tilde Z^{\text{gate}}_{b,g,p,c}\bigr)}{\sum_{p'} \exp\bigl(\tilde Z^{\text{gate}}_{b,g,p',c}\bigr)} $$</p>
+  <p>$$ \text{kv}^{\text{out}}_{b,g,c} \;=\; \sum_{p=0}^{m'-1} S^{\text{w}}_{b,g,p,c} \cdot \tilde C^{\text{kv}}_{b,g,p,c} \qquad (m' = m\text{ 无 overlap}, 2m\text{ 有 overlap}) $$</p>
+  <p>对应代码就一行：<code class="inline">kv = (kv * score.softmax(dim=2)).sum(dim=2)</code>。</p>
+
+  <div class="warn">
+  <strong>为什么 softmax 在 channel 维独立做？</strong>常见的"对块内 token 加权"是<em>每 token 一个标量权重</em>（softmax 在 token 维，所有通道共享权重）。而这里是<em>每 token 每通道一个权重</em>—— 不同通道可以从不同 token 那里"摘"信息。例子：通道 $c=0$ 可能给 $p=0$ 高权重（"语义"通道关心块开头），通道 $c=300$ 给 $p=3$ 高权重（"句尾"通道关心块结尾）。这就是<strong>"learned channel-wise gated pooling"</strong>，比单标量权重表达力强 $D_h$ 倍。</p>
+  </div>
+
+  <h5>6.7 走一个具体例子（S=8, m=4, D_h=2, 无 overlap）</h5>
+  <p>简化设置：批大小 $B=1$，序列 $S=8$，压缩比 $m=4$，head_dim $D_h=2$，无 overlap（先看简单版，理解了再叠 overlap）。</p>
+  <p>预设 wkv 和 wgate 的输出（已经投影完毕）：</p>
+<pre>x → wkv  → C[1, 8, 2] = [[1,0], [0,1], [2,2], [-1,1],   # 第 0 块（t=0..3）
+                          [3,0], [0,3], [1,-1], [2,2]]  # 第 1 块（t=4..7）
+
+x → wgate→ Z[1, 8, 2] = [[1,0], [2,1], [0,2], [1,1],    # 第 0 块原 logit
+                          [0,2], [1,0], [2,1], [3,3]]   # 第 1 块原 logit
+
+ape[m=4, c=2]      = [[0.0, 0.0],    # p=0 的位置偏置
+                      [0.1, 0.0],    # p=1
+                      [0.0, 0.1],    # p=2
+                      [0.0, 0.0]]    # p=3</pre>
+
+  <p><strong>① 块化 + 加 ape：</strong></p>
+<pre>第 0 块的 logit Z'[0, p=0..3, c=0..1]:
+   p=0:[1+0.0, 0+0.0]=[1.0, 0.0]
+   p=1:[2+0.1, 1+0.0]=[2.1, 1.0]
+   p=2:[0+0.0, 2+0.1]=[0.0, 2.1]
+   p=3:[1+0.0, 1+0.0]=[1.0, 1.0]</pre>
+
+  <p><strong>② 通道 c=0 的 softmax</strong>（沿 p 归一化）：</p>
+  <p>logit 列：[1.0, 2.1, 0.0, 1.0]，最大 2.1，去最大后 [-1.1, 0, -2.1, -1.1]<br>
+  $\exp$ 列：[0.333, 1.000, 0.122, 0.333]，分母 = 1.788<br>
+  权重 $S^w[\cdot, c=0]$ = [0.186, 0.559, 0.068, 0.186]<br>
+  $C[\cdot, c=0]$ = [1, 0, 2, -1]<br>
+  $\text{kv}[g=0, c=0]$ = $0.186\cdot 1 + 0.559\cdot 0 + 0.068\cdot 2 + 0.186\cdot(-1) = \boxed{0.136}$</p>
+
+  <p><strong>③ 通道 c=1 的 softmax</strong>（独立做一次！）：</p>
+  <p>logit 列：[0.0, 1.0, 2.1, 1.0]，最大 2.1<br>
+  权重 $S^w[\cdot, c=1]$ = [0.066, 0.180, 0.575, 0.180]<br>
+  $C[\cdot, c=1]$ = [0, 1, 2, 1]<br>
+  $\text{kv}[g=0, c=1]$ = $0.066\cdot 0 + 0.180\cdot 1 + 0.575\cdot 2 + 0.180\cdot 1 = \boxed{1.510}$</p>
+
+  <p>所以第 0 条压缩 KV = <code>[0.136, 1.510]</code>。同理算第 1 块得到第 1 条压缩 KV。原本 8 个 token × 2 维 = 16 个数，压成 2 条 × 2 维 = 4 个数（4× 压缩比，符合预期）。</p>
+
+  <div class="tip">
+  <strong>这个例子能学到 3 件事：</strong>
+  <ol class="tight">
+    <li>通道 0 的"赢家" token（$p=1$，权重 0.559）和通道 1 的"赢家"（$p=2$，权重 0.575）<strong>不是同一个 token</strong>—— 这正是 channel-wise softmax 的灵活性。</li>
+    <li>位置偏置 <code class="inline">ape</code> 让"块开头/中间/末尾"的 token 有先验差异，相当于把"块内顺序"信息硬编码进去。</li>
+    <li>压缩比 = $m$，因为输入 $S\cdot D_h$ 数据被压成 $(S/m)\cdot D_h$。注意：信息<em>不是</em>无损压缩，只是模型学到"留住对下游 attention 有用的部分"。</li>
+  </ol>
+  </div>
+
+  <h5>6.8 后处理：Norm + RoPE + 量化</h5>
+  <pre>kv = self.norm(kv)                                # ① RMSNorm(D_h=512)
+apply_rotary_emb(kv[..., -64:], freqs_cis_at_g)   # ② 只对最后 64 维施加 RoPE
+                                                     #    用的是块号 g 对应的位置
+                                                     #    （prefill 时每隔 m 取一个 freqs_cis）
+if self.rotate:                                   # ③a Indexer 内置版
+    kv = rotate_activation(kv)                     #     快速 Hadamard 变换（旋转 D_i=128 维）
+    fp4_act_quant(kv, block=32, inplace=True)      #     FP4 仿真（QDQ）
+else:                                             # ③b 主 Attention 版
+    act_quant(kv[..., :-64], 64, ..., inplace=True)#    只对 nope 部分（前 448 维）做 FP8 仿真
+                                                     #    rope 部分（后 64 维）保持 BF16 精度</pre>
+  <ul class="tight">
+    <li><strong>① RMSNorm：</strong>沿 $D_h$ 维归一化，让压缩 KV 的"长度"标准化。</li>
+    <li><strong>② RoPE 用的是块位置：</strong>压缩 KV 对应的"位置"是块号 $g \cdot m$（即块的起始 token 位置），所以 <code class="inline">freqs_cis[::ratio]</code>。<code class="inline">compress_rope_theta=160000</code>（远大于主 RoPE 的 10000），让压缩 KV 在更大的位置范围里仍可分辨。</li>
+    <li><strong>③a rotate=True：</strong>Hadamard 旋转把"局部峰值"打散到所有通道，让 FP4 量化误差更均匀分布（FP4 范围只有 ±6，对峰值很敏感）。</li>
+    <li><strong>③b rotate=False：</strong>主路径只对 nope 部分（前 $D_h - 64 = 448$ 维）做 FP8，rope 部分保持 BF16，避免量化干扰位置编码。</li>
+  </ul>
+
+  <h5>6.9 写回 KV cache</h5>
+  <pre>if start_pos == 0:                                # prefill
+    self.kv_cache[:bsz, :seqlen // ratio] = kv    # 一次性写 S/m 条
+else:                                             # decode（每 m 步才触发一次）
+    if (start_pos + 1) % ratio == 0:
+        self.kv_cache[:bsz, start_pos // ratio] = kv.squeeze(1)</pre>
+  <p>解码时只有"块满了"才写一条 — 这意味着 KV cache 增长非常慢（HCA 每 128 步写 1 条；CSA 每 4 步写 1 条）。</p>
+  <p>额外两个 buffer：<code class="inline">kv_state</code> / <code class="inline">score_state</code> — 在 decode 阶段缓存"当前正在累积的块"和"上一块"（用于 overlap），它们在生成新 token 时被增量填充，等到块满后才喂给 softmax-pool。</p>
+
+  <h5>6.10 TP 处理</h5>
+  <p>Compressor 全部 <strong>不做 TP 切分</strong>。原因：</p>
+  <ul class="tight">
+    <li>它产出的是<strong>共享 KV</strong>（MQA 单头），所有 attention 头共用，每张卡都需要完整的 $D_h=512$ 维 KV。</li>
+    <li>权重 $W^{\text{wkv}}, W^{\text{wgate}}$ 大小是 $7168 \times 1024 = 7.3$M 参数，FP32 也才 30MB，复制到每卡完全可以接受。</li>
+    <li>切分反而要引入 AllGather 把 KV 拼回完整 $D_h$，得不偿失。</li>
+  </ul>
+
+  <h5>6.11 性能特性</h5>
+  <table>
+    <tr><th>设计点</th><th>原因</th></tr>
+    <tr><td>FP32 计算</td><td>压缩 KV 是后续所有 attention 的依赖，精度差一点，topk 选错就是另一组 KV，影响巨大</td></tr>
+    <tr><td>双流（wkv + wgate）</td><td>"内容"与"加权权重"解耦学习，比单流（如直接加权 average）容量更大</td></tr>
+    <tr><td>Channel-wise softmax</td><td>每通道独立选 token，比 token-wise 更灵活（容量 ×$D_h$）</td></tr>
+    <tr><td>overlap=True (CSA)</td><td>避免硬切边界丢失邻接信息，但只在 ratio=4 时启用（ratio=128 时 overlap 收益小，且 buffer 太大）</td></tr>
+    <tr><td>位置偏置 ape</td><td>注入"块内顺序"先验</td></tr>
+    <tr><td>compress_rope_theta=160000</td><td>压缩 KV 跨度大（每条覆盖 $m$ 个原位置），用更大的 base 防止 RoPE 频率冲突</td></tr>
+  </table>
 </div>
 </section>
 
 <!-- =================== Module: Indexer =================== -->
 <section id="m-idx">
 <div class="module attn">
-  <h4>⑦ Indexer — Lightning Indexer（CSA 专用学习式稀疏选择器）</h4>
-  <p><strong>用途：</strong>在 CSA (ratio=4) 层中，"原始" KV 太多，全部 attend 太贵。Indexer 用一个轻量小模型（FP4 量化）学习<em>"哪些压缩 KV 块对当前 query 最重要"</em>，输出 top-1024 索引。</p>
+  <h4>⑦ Indexer — Lightning Indexer（深度详解）</h4>
 
-  <p>论文 §2.3.1 公式 (13)–(17)。本质是一个<strong>极轻量级</strong> attention：64 头 × 128 维 + FP4 量化。</p>
+  <p><strong>这一步的目标：</strong>给定当前 query 位置 $i$，从所有 $T$ 条<em>压缩</em> KV（来自 Indexer 自带的 Compressor）中挑出 <strong>top-$k_i = 1024$</strong> 条最相关的，记下它们的索引返回给主 attention。</p>
+
+  <p>本质：Indexer 是一个 <em>极轻量级 mini-attention</em>，专门用来"打分 + 选 KV"，<strong>不</strong>真正做 attention 输出。它替代了"全 KV 都 attend"，让 CSA 层只看 ~1024 条压缩 KV，把 attention 的有效 K 维度从 $S/4$ 降到 $1024$。</p>
+
+  <p>论文 §2.3.1 公式 (13)–(17)。下面分 10 小步详细讲清楚（含每个下标含义、为什么用 ReLU 不是 softmax、TP 切头怎么 AllReduce、还有一个 H_i=2, T=3 的数值例子）。</p>
 
   <div class="row">
     <div class="box in">
       <div class="ttl">输入</div>
-      x: <span class="shape">[B, S, d]</span> (隐状态)<br>
-      qr: <span class="shape">[B, S, r_q=1536]</span> (主 attention 的 q_a)
+      <code>x</code>: <span class="shape">[B, S, d=7168]</span>（隐状态，给内部 Compressor 用）<br>
+      <code>qr</code>: <span class="shape">[B, S, r_q=1536]</span>（主 attention 的 wq_a 输出，<strong>复用</strong>它来省一次 1536 维投影）<br>
+      <code>start_pos</code>, <code>offset</code>: int
     </div>
     <div class="box out">
       <div class="ttl">输出</div>
-      topk_idxs: <span class="shape">[B, S, k_i=1024]</span> int
+      <code>topk_idxs</code>: <span class="shape">[B, S, k_i=1024]</span> int<br>
+      （每个 query 位置 $i$ 给一组要看的 KV 索引；与 win_cache 的索引在统一 KV cache 中由 <code class="inline">offset</code> 拼接）
     </div>
   </div>
 
-  <h4>计算流程</h4>
+  <h5>7.1 整体流程一图概览</h5>
+<pre>① qr ──ColPar Linear (wq_b)──→ q_indexer [B,S,H_i_local,D_i]
+                                          │
+                                    ② RoPE on last 64 dims
+                                          │
+                                    ③ Hadamard 旋转
+                                          │
+                                    ④ FP4 量化（QDQ 仿真）
+                                          │           ┌─ ⑤ 内部 Compressor (rotate=True, FP4)
+                                          │           │     x → 压缩 KV → kv_cache_indexer
+                                          ▼           ▼
+                                ⑥ einsum 评分: q · K^T → [B,S,H_i_local,T]
+                                          │
+                            ⑦ ReLU + per-head weights 加权 + 求和 → [B,S,T]
+                                          │
+                                    ⑧ AllReduce (TP) → 完整评分
+                                          │
+                              ⑨ 因果 mask（防看未来）
+                                          │
+                              ⑩ TopK 选 1024 + 加 offset
+                                          ▼
+                                  topk_idxs [B,S,k_i=1024]</pre>
 
-  <p><strong>① Indexer Q 投影（列并行 + Hadamard 旋转 + FP4 量化）</strong></p>
-  <p>$$ q^I = \text{Linear}(qr;\, W^{IUQ}) \to \text{unflatten}[H_i=64, D_i=128] $$</p>
-  <p>$$ q^I[\dots, -64:] \leftarrow \text{RoPE}(\cdots);\quad q^I \leftarrow \text{Hadamard}(q^I);\quad q^I \leftarrow \text{FP4-QDQ}(q^I) $$</p>
+  <h5>7.2 变量含义（务必看清下标）</h5>
+  <table>
+  <tr><th>符号</th><th>含义</th><th>取值/形状</th></tr>
+  <tr><td>$b$</td><td>batch 索引</td><td>$0 \le b < B$</td></tr>
+  <tr><td>$i$</td><td><strong>query 位置</strong>（"我是哪个 token，要选 KV"）</td><td>$0 \le i < S$（代码里叫 <code>s</code>，和压缩位置 <code>t</code> 区分）</td></tr>
+  <tr><td>$j$</td><td><strong>压缩 KV 位置</strong>（"候选给我看的 KV 块号"）</td><td>$0 \le j < T = (\text{start\_pos}+S)/m$（代码里叫 <code>t</code>）</td></tr>
+  <tr><td>$h$</td><td>Indexer 头索引（注意：和主 Attention 的头是<strong>完全独立</strong>的，仅用于评分）</td><td>$0 \le h < H_i = 64$（TP=2 每卡持 32 个）</td></tr>
+  <tr><td>$D_i$</td><td>Indexer head 的维度</td><td>128（远小于主 Attention 的 $D_h=512$）</td></tr>
+  <tr><td>$H_i$</td><td>Indexer 总头数</td><td>64</td></tr>
+  <tr><td>$m$ (ratio)</td><td>压缩比（Indexer 用 ratio=4）</td><td>4</td></tr>
+  <tr><td>$T$</td><td>当前总共有多少条压缩 KV（随序列增长）</td><td>$\lceil \text{end\_pos}/m \rceil$</td></tr>
+  <tr><td>$k_i$</td><td>top-k 取多少</td><td>1024（不超过当前可用的 $T$）</td></tr>
+  <tr><td>$qr_{b,i}$</td><td>主 Attention 的 q_a 输出（LoRA 中间表示）</td><td>$\in \mathbb{R}^{1536}$</td></tr>
+  <tr><td>$q^I_{b,i,h}$</td><td>Indexer 的第 $h$ 头在位置 $i$ 的 query</td><td>$\in \mathbb{R}^{D_i=128}$</td></tr>
+  <tr><td>$K^I_{b,j}$</td><td>Indexer 的第 $j$ 条压缩 KV（<strong>无 head 下标，单头共享</strong>）</td><td>$\in \mathbb{R}^{D_i=128}$</td></tr>
+  <tr><td>$w^I_{b,i,h}$</td><td>Indexer 的"per-head 重要性权重"（来自 weights_proj，FP32 标量）</td><td>$\in \mathbb{R}$，可正可负</td></tr>
+  <tr><td>$I_{b,i,j}$</td><td>第 $i$ 个 query 给第 $j$ 条压缩 KV 的<strong>评分</strong>（所有头加权和）</td><td>$\in \mathbb{R}_{\ge 0}$（因为 ReLU）</td></tr>
+  </table>
 
-  <p><strong>② 自带 Compressor (ratio=4, rotate=True, FP4)</strong></p>
-  <pre>self.compressor(x, start_pos)   # 产出 kv ∈ [B, S/4, 128]，存入 self.kv_cache</pre>
+  <div class="tip">
+  <strong>3 个最容易混的下标：</strong>
+  <ul class="tight">
+    <li>$i$ 是 query 位置（原序列），$j$ 是 KV 位置（<strong>压缩后</strong>序列），二者不在同一时间轴！$j$ 的取值范围是 $[0, S/m)$ 而不是 $[0, S)$。</li>
+    <li>$h$ 在 Indexer 里只用于"内部打分聚合"，<strong>不会传到主 Attention</strong>—— Indexer 输出的是<em>聚合后</em>的标量评分 $I_{b,i,j}$。</li>
+    <li>$K^I$ 没有 $h$ 下标 — Indexer 的 K 是单头共享（类似 MQA），所有 64 个 query 头共用同一组 K。</li>
+  </ul>
+  </div>
 
-  <p><strong>③ Per-head 评分权重投影（列并行）</strong></p>
-  <p>$$ w^I = \text{Linear}(x;\, W^w)\cdot \frac{1}{\sqrt{D_i \cdot H_i}} \quad \in \mathbb{R}^{B \times S \times 64} $$</p>
+  <h5>7.3 Indexer Q 投影（列并行 ColumnParallelLinear）</h5>
+  <p>对每个 query 位置，从 $qr \in \mathbb{R}^{1536}$ 投出 $H_i \cdot D_i = 64 \cdot 128 = 8192$ 维：</p>
+  <p>$$ q^I_{b,i} \;=\; qr_{b,i}\, W^{I,\text{wqb}},\qquad W^{I,\text{wqb}} \in \mathbb{R}^{1536 \times 8192} $$</p>
+  <p>然后 unflatten 成 $[H_i=64, D_i=128]$ 两维。代码：</p>
+  <pre>q = self.wq_b(qr)                        # ColPar: 1536 → 8192 (per-rank: 4096)
+q = q.unflatten(-1, (n_local_heads, D_i))  # → [B, S, 32, 128]  per rank with TP=2</pre>
+  <p><strong>TP=2 切头：</strong>列并行让 rank 0 持有头 0..31 的权重 <span class="shape split">[4096, 1536]</span>，rank 1 持有头 32..63。每卡只算自己那 32 头的 query。</p>
 
-  <p><strong>④ Index 评分（论文公式 16）</strong></p>
-  <p>$$ I_{t,s} = \sum_{h=1}^{H_i} w^I_{t,h}\cdot \text{ReLU}\!\left(q^I_{t,h} \cdot K^{\text{IComp}}_s\right) $$</p>
-  <p>einsum: <code class="inline">"bshd,btd->bsht"</code> → 然后 ReLU·weights 求和。注意是 <strong>ReLU 不是 softmax</strong>，因此评分非负且稀疏。</p>
-  <p>TP=2 时各卡只算 32 头，最后做 AllReduce(index_score) 得到完整评分。</p>
+  <h5>7.4 RoPE 注入位置信息（仅最后 64 维）</h5>
+  <p>$$ q^I_{b,i,h}[\dots, -64:] \leftarrow \text{RoPE}(q^I_{b,i,h}[\dots, -64:],\, \text{freqs\_cis}[i]) $$</p>
+  <p>前 64 维（"nope"部分）保持不动。这是和主 Attention 一样的 hybrid RoPE 设计。</p>
 
-  <p><strong>⑤ Top-k 选择</strong></p>
-  <p>$$ \text{topk\_idxs} = \text{TopK}_{1024}(I_{t,:}) + \text{offset} $$</p>
-  <p>offset 是为了和 sliding window 部分的索引对齐到统一 KV cache 中。</p>
+  <h5>7.5 Hadamard 旋转（rotate_activation）</h5>
+  <p>$$ q^I_{b,i,h} \leftarrow H q^I_{b,i,h},\qquad H \in \mathbb{R}^{D_i\times D_i}, H^T H = D_i \cdot I $$</p>
+  <p>$H$ 是 Hadamard 矩阵（$\pm 1$ 元素的正交矩阵，可用 fast Hadamard transform $O(D_i \log D_i)$ 完成）。</p>
+  <p><strong>为什么要旋转？</strong>FP4 只有 ±6 的范围 + UE8M0 scale，对"少数极端大值"很敏感。Hadamard 把任何向量打散到所有维度上"均匀分布幅值"（信号能量被平均到 $D_i$ 个分量），让量化误差均匀分布，不会有"哪一维严重失真"的问题。</p>
 
-  <h4>TP=2 切分</h4>
+  <h5>7.6 FP4 量化（QDQ 仿真）</h5>
+  <pre>fp4_act_quant(q, fp4_block_size=32, inplace=True)   # block=32 的 UE8M0-FP4 仿真</pre>
+  <p>每 32 个连续元素共享一个 power-of-2 scale，然后量化到 FP4(E2M1) 再反量化回 BF16，模拟 FP4 推理时的精度损失（QAT — Quantization-Aware Training）。</p>
+
+  <h5>7.7 内部 Compressor 产 K（rotate=True, FP4）</h5>
+  <pre>self.compressor(x, start_pos)
+# x: [B, S, d=7168] → kv_cache_indexer: [B, T, D_i=128]
+# 注意：head_dim 是 128（Indexer 用），不是主 Attention 的 512</pre>
+  <p>这里调用的就是模块 6 讲过的 Compressor，但参数是 $\text{head\_dim}=128$, $\text{rotate}=\text{True}$, FP4 量化。它产出的 $K^I_{b,j}$ 是<strong>Indexer 专用的</strong>压缩 KV（独立于主 Attention 的压缩 KV cache，但共用了 Compressor 的代码）。</p>
+  <p>Compressor 内部也做了 RoPE → Hadamard → FP4，所以 $K^I$ 已经在和 $q^I$ 相同的"FP4-QDQ + Hadamard 空间"里。</p>
+
+  <h5>7.8 Per-head 评分权重 weights_proj</h5>
+  <p>$$ w^I_{b,i,h} \;=\; \bigl(x_{b,i}\, W^{I,\text{wproj}}\bigr)_h \cdot \frac{1}{\sqrt{D_i}}\cdot \frac{1}{\sqrt{H_i}} $$</p>
+  <p>$W^{I,\text{wproj}} \in \mathbb{R}^{d \times H_i}$，列并行（rank 0 持头 0..31，rank 1 持 32..63）。BF16 精度。</p>
+  <p>解释 scaling：$1/\sqrt{D_i}$ 是常规的 attention scale；$1/\sqrt{H_i}$ 是因为后面要在 $H_i$ 个头上求和，需要先除一下控制方差。</p>
+  <p><code class="inline">weights = self.weights_proj(x) * (softmax_scale * H_i**-0.5)</code></p>
+
+  <h5>7.9 评分公式（论文公式 16）— 核心数学步</h5>
+  <p>对每个 query 位置 $i$、每条压缩 KV $j$，<strong>所有 Indexer 头</strong>的内积过 ReLU 后加权求和：</p>
+  <p>$$ \boxed{I_{b,i,j} \;=\; \sum_{h=0}^{H_i-1} w^I_{b,i,h} \cdot \text{ReLU}\!\bigl(q^I_{b,i,h} \cdot K^I_{b,j}\bigr)} \quad \in \mathbb{R}_{\ge 0} $$</p>
+  <p>对应代码就 2 行：</p>
+  <pre>index_score = torch.einsum("bshd,btd->bsht", q, kv_cache)   # [B, S, H_i, T]
+index_score = (index_score.relu_() * weights.unsqueeze(-1)).sum(dim=2)   # [B, S, T]</pre>
+
+  <p><strong>einsum <code>"bshd,btd→bsht"</code> 拆开看：</strong></p>
+  <ul class="tight">
+    <li>左操作数 $q[b,s,h,d]$ —— 这里的 <code>s</code> 是 query 位置 $i$，<code>d</code> 是 head_dim $D_i$</li>
+    <li>右操作数 $K[b,t,d]$ —— 这里的 <code>t</code> 是 KV 位置 $j$（注意右边没有 <code>h</code>，因为 K 是单头共享）</li>
+    <li>输出 $\text{score}[b,s,h,t]$ —— 每个 (query, head, KV) 三元组一个标量内积</li>
+    <li>求和维度是 <code>d</code>（head_dim），即标准的"q 点乘 k"</li>
+  </ul>
+
+  <div class="warn">
+  <strong>为什么用 ReLU 不是 softmax？</strong>三个原因：
+  <ul class="tight">
+    <li><strong>稀疏性：</strong>ReLU 让"内积 ≤ 0 的 KV"评分直接归零，自然达到稀疏化效果（softmax 不会把任何值真正归零）。</li>
+    <li><strong>可加性：</strong>多头通过求和聚合而非 softmax 平均，得到的最终分数 $I_{b,i,j}$ 是非负的可加分数，<strong>同一个 KV 在多个头都"匹配"时分数会更高</strong>—— 正是我们想要的 top-k 评分语义。</li>
+    <li><strong>计算便宜：</strong>topk 不需要分母归一化（softmax 排序结果与未归一化的指数排序结果不一定相同；而 ReLU+sum 直接给出可比较的标量分数）。</li>
+  </ul>
+  </div>
+
+  <h5>7.10 走一个具体例子（H_i=2, T=3, D_i=2）</h5>
+  <p>简化设置：1 个 batch、1 个 query 位置、2 个 Indexer 头、3 条压缩 KV、$D_i=2$。</p>
+<pre>查询的 query 向量（已经过 RoPE/Hadamard/FP4-QDQ）：
+   q^I[h=0] = [1, 0]
+   q^I[h=1] = [0, 1]
+
+3 条压缩 KV：
+   K^I[j=0] = [ 1, 1]
+   K^I[j=1] = [-1, 2]
+   K^I[j=2] = [ 0, 1]
+
+per-head 权重（来自 weights_proj）：
+   w^I[h=0] = 0.5
+   w^I[h=1] = 0.3</pre>
+
+  <p><strong>① 算所有 (h,j) 的内积</strong>（einsum bshd,btd→bsht 的中间结果）：</p>
+  <table>
+    <tr><th>(h, j)</th><th>q · K</th><th>结果</th></tr>
+    <tr><td>(0, 0)</td><td>1·1+0·1</td><td>1</td></tr>
+    <tr><td>(0, 1)</td><td>1·(-1)+0·2</td><td>-1</td></tr>
+    <tr><td>(0, 2)</td><td>1·0+0·1</td><td>0</td></tr>
+    <tr><td>(1, 0)</td><td>0·1+1·1</td><td>1</td></tr>
+    <tr><td>(1, 1)</td><td>0·(-1)+1·2</td><td>2</td></tr>
+    <tr><td>(1, 2)</td><td>0·0+1·1</td><td>1</td></tr>
+  </table>
+
+  <p><strong>② ReLU + 加权求和 → 每个 j 一个评分：</strong></p>
+  <ul class="tight">
+    <li>$I[j=0] = 0.5\cdot\text{ReLU}(1) + 0.3\cdot\text{ReLU}(1) = 0.5 + 0.3 = \boxed{0.8}$</li>
+    <li>$I[j=1] = 0.5\cdot\text{ReLU}(-1) + 0.3\cdot\text{ReLU}(2) = 0 + 0.6 = \boxed{0.6}$</li>
+    <li>$I[j=2] = 0.5\cdot\text{ReLU}(0) + 0.3\cdot\text{ReLU}(1) = 0 + 0.3 = \boxed{0.3}$</li>
+  </ul>
+
+  <p><strong>③ TopK（这里取 $k_i=2$）：</strong>排序 $I = [0.8, 0.6, 0.3]$，topk 取前 2 → 索引 = $[0, 1]$。这就是 <code>topk_idxs</code> 返回给主 Attention 的内容（"看 j=0 和 j=1 这两条压缩 KV 就够了，j=2 跳过"）。</p>
+
+  <div class="tip">
+  <strong>这个例子能学到 4 件事：</strong>
+  <ol class="tight">
+    <li>头 0 给"水平方向"通道相关的 KV（j=0）打高分；头 1 给"垂直方向"（j=1，因为 K 在 c=1 上值大）打高分。<strong>不同头各自关注不同模式</strong>—— 这正是多头机制存在的意义。</li>
+    <li>$j=1$ 在头 0 那里是负内积（被 ReLU 干掉），但头 1 给它高分救回来 → 综合 0.6。<strong>多头投票"或运算"语义</strong>。</li>
+    <li>$j=2$ 在两个头都没有特别高的内积，最终得分最低，被 topk 淘汰。<strong>稀疏化的本质就是抛弃这种"两头都不亮"的 KV</strong>。</li>
+    <li>TP=2 时各卡只算一半头（$h$ 维分片），所以本卡 $I$ 是"部分和"，需要 AllReduce 加上另一卡的部分才得到完整评分（下一节）。</li>
+  </ol>
+  </div>
+
+  <h5>7.11 AllReduce 跨卡聚合</h5>
+  <p>因为求和 $\sum_h$ 在 $h$ 维上做，而 $h$ 在 TP 中被切到不同卡，每卡只能算"自己的头贡献"。两卡相加才得到完整评分：</p>
+  <pre>if world_size > 1:
+    dist.all_reduce(index_score)   # SUM 模式，跨 TP 组聚合
+# 现在每卡都有完整的 [B, S, T] 评分</pre>
+  <p>通信量：$B \cdot S \cdot T \cdot 4\,\text{B}$（FP32 标量，每 query 一组），相对很小。</p>
+
+  <h5>7.12 因果 mask（prefill 防看未来）</h5>
+  <p>在 prefill 阶段（<code>start_pos == 0</code>），query 位置 $i$ <strong>只能看</strong>"对应位置之前已经压完的块"，否则会泄漏未来 token：</p>
+  <pre>mask = arange(S/m).repeat(S, 1) >= arange(1, S+1).unsqueeze(1) // m
+index_score += where(mask, -inf, 0)  # 把"未来块"的评分置 -inf</pre>
+  <p>含义：query 位置 $i$ 只能看到 $j \le \lfloor (i+1)/m \rfloor - 1$ 的压缩块。再后面的块对它来说就是"未来"，softmax 之前置 $-\infty$（这里没 softmax，但 topk 排序时 $-\infty$ 自然垫底）。</p>
+
+  <h5>7.13 TopK + offset 拼回统一索引空间</h5>
+  <pre>topk_idxs = index_score.topk(min(k_i, end_pos // m), dim=-1)[1]   # [B, S, ≤1024]
+if start_pos == 0:
+    # prefill 时还要把"还没压出来的块"的索引（topk 仍然挑出来的也不行）置 -1
+    mask = topk_idxs >= arange(1, S+1).unsqueeze(1) // m
+    topk_idxs = where(mask, -1, topk_idxs + offset)
+else:
+    topk_idxs += offset</pre>
+  <p><strong>offset 是什么？</strong>主 Attention 的 KV cache 是<strong>滑动窗口 KV + 压缩 KV 拼接</strong>：</p>
+  <pre>kv_cache_layout = [ window 部分 (win_size=128 条原 KV) | 压缩部分 (S/m 条压缩 KV) ]
+                  ↑ 索引 0..win_size                    ↑ 索引 win_size..win_size+T</pre>
+  <p>Indexer 输出的 topk_idxs 取值范围是 $[0, T)$，加上 <code>offset=win_size</code> 后变成 $[win\_size, win\_size+T)$，正好对齐到统一 KV cache 中"压缩部分"的位置。主 sparse_attn 用这个统一索引去 gather KV。</p>
+
+  <h5>7.14 TP=2 切分总图</h5>
   <div class="tp-grid">
     <div class="col r0">
       <div class="ttl">rank 0</div>
-      Indexer.wq_b: <span class="shape split">[4096, 1536]</span> 持头 0..31<br>
-      weights_proj: <span class="shape split">[32, 7168]</span><br>
-      算部分评分 → AllReduce
+      <strong>Q 投影：</strong>Indexer.wq_b <span class="shape split">[4096, 1536]</span> 持头 0..31<br>
+      <strong>权重投影：</strong>weights_proj <span class="shape split">[32, 7168]</span> 持头 0..31<br>
+      <strong>内部 Compressor：</strong>不切（FP32 / 共享）<br>
+      <strong>评分：</strong>einsum 仅算自己 32 头 → 部分和 [B,S,T]<br>
+      ── AllReduce ──→
+      <strong>TopK：</strong>本地决策 1024 索引
     </div>
     <div class="col r1">
       <div class="ttl">rank 1</div>
-      Indexer.wq_b: <span class="shape split">[4096, 1536]</span> 持头 32..63<br>
-      weights_proj: <span class="shape split">[32, 7168]</span><br>
-      算部分评分 → AllReduce
+      <strong>Q 投影：</strong>Indexer.wq_b <span class="shape split">[4096, 1536]</span> 持头 32..63<br>
+      <strong>权重投影：</strong>weights_proj <span class="shape split">[32, 7168]</span> 持头 32..63<br>
+      <strong>内部 Compressor：</strong>不切（FP32 / 共享）<br>
+      <strong>评分：</strong>einsum 仅算自己 32 头 → 部分和 [B,S,T]<br>
+      ←── AllReduce ──
+      <strong>TopK：</strong>本地决策 1024 索引（和 rank 0 完全一致，因为输入相同）
     </div>
   </div>
-  <div class="note">Indexer 占 V4 计算量的极小一部分（FP4 + 64 头 + 极小 head_dim），但是它<strong>极大降低了 attention 的 K（attended tokens）</strong>，是长上下文效率的关键。</div>
+
+  <h5>7.15 完整伪代码（对照 model.py:402）</h5>
+<pre>def Indexer.forward(x, qr, start_pos, offset):
+    # ① Q 投影 + RoPE + Hadamard + FP4 (per rank H_i_local heads)
+    q = self.wq_b(qr).unflatten(-1, (H_i_local, D_i))
+    apply_rotary_emb(q[..., -64:], freqs_cis)
+    q = rotate_activation(q)                        # Hadamard
+    fp4_act_quant(q, block=32, inplace=True)
+
+    # ② 内部 Compressor 更新 K 缓存 (rotate=True, FP4)
+    self.compressor(x, start_pos)
+    K = self.kv_cache[:bsz, :end_pos // ratio]      # [B, T, D_i]
+
+    # ③ 算 per-head 权重
+    w = self.weights_proj(x) * (1/sqrt(D_i*H_i))    # [B, S, H_i_local]
+
+    # ④ 评分 + ReLU + 加权求和
+    score = einsum("bshd,btd->bsht", q, K)          # [B,S,H_i_local,T]
+    score = (score.relu_() * w[..., None]).sum(dim=2)  # [B,S,T]
+
+    # ⑤ TP AllReduce
+    if world_size > 1: dist.all_reduce(score)
+
+    # ⑥ Causal mask (prefill only)
+    if start_pos == 0:
+        mask = ...
+        score += where(mask, -inf, 0)
+
+    # ⑦ TopK + offset
+    idxs = score.topk(min(k_i, end_pos//ratio), dim=-1)[1]
+    if start_pos == 0:
+        mask = idxs >= arange(1, S+1).unsqueeze(1) // ratio
+        idxs = where(mask, -1, idxs + offset)
+    else:
+        idxs += offset
+    return idxs</pre>
+
+  <h5>7.16 性能特性 + 设计哲学</h5>
+  <table>
+    <tr><th>设计点</th><th>原因 / 收益</th></tr>
+    <tr><td>FP4 + 64 头 + $D_i=128$</td><td>计算量约 $2 \cdot 1536 \cdot 8192 + 2 \cdot 64 \cdot 128 \cdot T \approx 25\text{M} + 16T\,\text{FLOPs}$，远小于主 Attention（$\sim 482$M），但收益是把主 attention 的 K 维度从 $T$ 降到 1024</td></tr>
+    <tr><td>复用主 Attention 的 qr</td><td>省一次 1536 维 Linear；qr 已经是"经过 q_norm 后的低秩 LoRA 中间"，对位置敏感的下游任务都有用</td></tr>
+    <tr><td>ReLU 而非 Softmax</td><td>评分语义就是"投票打分"，不需要归一化分布；多头加和让"多个头都点头"的 KV 自然分数更高</td></tr>
+    <tr><td>独立的 Compressor + Hadamard + FP4</td><td>主 Attention 的压缩 KV 需要 BF16 精度（直接喂进 attention），但 Indexer 只用来评分，FP4 误差容忍度高 → 节省内存/计算</td></tr>
+    <tr><td>weights_proj 直接从 x 出发</td><td>"重要性权重"和"内容向量"应该独立学习，否则会和 q 的语义耦合</td></tr>
+    <tr><td>不在所有层都用</td><td>仅 ratio=4 的 CSA 层启用 (~29 层)；HCA 层（ratio=128）用确定性映射 <code class="inline">get_compress_topk_idxs</code> 即可</td></tr>
+  </table>
+
+  <div class="note">
+  Indexer 占 V4 总计算量极小（&lt;1%），但<strong>极大降低了主 Attention 的 K（attended tokens）数量</strong>，把 attention 复杂度从 $O(S \cdot T)$ 降到 $O(S \cdot k_i) = O(1024 S)$，是 V4 长上下文（百万 token）效率的真正关键。这一思想来自论文 §2.3 的 Lightning Indexer 设计。
+  </div>
 </div>
 </section>
 
